@@ -1,0 +1,187 @@
+/// La pantalla de la NES: 32 x 30 mosaicos de 8 x 8, hasta 3 colores por mosaico, y sprites encima.
+namespace beats
+
+pub const W: u64 = 256
+pub const H: u64 = 240
+
+/// Color de cada texto: se suma al numero de mosaico.
+const WHITE: u64 = 0
+const GRAY: u64 = 64
+const RED: u64 = 128
+
+pub struct Screen {
+    tiles: Vec<u8>
+    base: Vec<u8>
+    map: Vec<u8>
+    pal: Vec<u8>
+    /// Un color de la consola (0 a 63) por pixel.
+    pub px: Vec<u8>
+}
+
+pub fn Screen.new() -> Screen fails { std.Malformed } {
+    let tiles: Vec<u8> = []
+    tiles.push_hex_decoded(beats.data.tiles())?
+    let base: Vec<u8> = []
+    base.push_hex_decoded(beats.data.screen())?
+    let pal: Vec<u8> = []
+    pal.push_hex_decoded(beats.data.palette())?
+    Screen { tiles, map: base.clone(), base, pal, px: Vec.filled(W * H, 0) }
+}
+
+/// Los colores de la NES, como los muestra Mesen.
+pub fn nes_rgb(c: u8) -> u32 {
+    match c {
+        0x0C => 0x00404D
+        0x16 => 0xB53120
+        0x30 => 0xFFFEFF
+        0x28 => 0xBCBE00
+        0x2A => 0x5CE430
+        0x21 => 0x64B0FF
+        0x24 => 0xF36AFF
+        0x1A => 0x0C9300
+        0x17 => 0x994E00
+        _ => 0
+    }
+}
+
+priv fn Screen.tile(mut s: Screen, x: u64, y: u64, t: u64) { s.map[y * 32 + x] = t.to_u8() }
+
+priv fn Screen.text(mut s: Screen, x: u64, y: u64, t: str, color: u64) {
+    for i in 0..t.len() { s.tile(x + i, y, t.byte(i).to_u64() - 32 + color) }
+}
+
+priv fn Screen.bit(s: Screen, table: u64, t: u64, x: u64, y: u64) -> u64 {
+    let a = table + t * 16 + y
+    let b = 7 - x
+    ((s.tiles[a].to_u64() >> b) & 1) | (((s.tiles[a + 8].to_u64() >> b) & 1) << 1)
+}
+
+priv fn Screen.sprite(mut s: Screen, x: u64, y: u64, t: u64, pal: u64) {
+    for j in 0..8 {
+        for i in 0..8 {
+            let c = s.bit(0x1000, t, i, j)
+            if c != 0 && x + i < W && y + j < H { s.px[(y + j) * W + x + i] = s.pal[16 + pal * 4 + c] }
+        }
+    }
+}
+
+/// Fila de mosaicos de cada pista: 8 de bateria y 3 de melodia.
+pub fn lane_row(i: u64) -> u64 { if i < 8 { 4 + i * 2 } else { 6 + i * 2 } }
+
+/// Numero de pista en el motor: la segunda pagina de bateria son 11 a 18.
+pub fn lane_id(page: u64, i: u64) -> u64 { if page == 1 && i < 8 { LANE2 + i } else { i } }
+
+pub fn muted(e: Engine, page: u64, i: u64) -> bool {
+    if i >= 8 { return (e.mute_m >> (i - 8)) & 1 == 1 }
+    ((if page == 1 { e.mute_x } else { e.mute_d }) >> i) & 1 == 1
+}
+
+priv fn note_name(e: Engine, n: u64, bass: bool) -> str {
+    if n == 0 { return "---" }
+    if n == 1 { return "OFF" }
+    let k = n - 2
+    let a = beats.data.NOTES + (k % 12) * 2
+    let out = ""
+    out.push_byte(e.m[a])
+    out.push_byte(e.m[a + 1])
+    std.text.push_u64(mut out, k / 12 + (if bass { 1 } else { 2 }))
+    out
+}
+
+/// Arma la pestana SEQ entera, igual que en la consola.
+pub fn Screen.draw_seq(mut s: Screen, e: Engine, cur: Cursor, error: u32) {
+    for i in 0..s.base.len() { s.map[i] = s.base[i] }
+    let pat = e.cur_pat
+    let word = match e.play {
+        0 => "STOP"
+        1 => "PLAY"
+        _ => "SONG"
+    }
+    let bank = ""
+    bank.push_byte((65 + pat / 8).to_u8() & 127)
+    let bpm = e.bpm()
+    s.text(14, 1, "PAT $bank${pat % 8 + 1} ${bpm / 100}${bpm / 10 % 10}${bpm % 10} $word", WHITE)
+    s.text(2, 3, if cur.page == 0 { "1/2" } else { "2/2" }, WHITE)
+    let len = e.pattern_len(pat)
+    let drums = if cur.page == 0 { e.pattern(pat) } else { e.pattern2(pat) }
+    for i in 0..11 {
+        let y = lane_row(i)
+        let quiet = muted(e, cur.page, i)
+        let name = beats.data.LANE_NAMES + lane_id(cur.page, i) * 4
+        for k in 0..4 { s.tile(2 + k, y, e.at(name + k) - 32 + (if quiet { GRAY } else { RED })) }
+        if quiet { s.text(25, y, "MUTE", RED) }
+        for x in 0..16 {
+            let off: u64 = if x >= len { 200 } else if x & 4 == 0 { 192 } else { 194 }
+            let t: u64 = if i >= 8 {
+                if e.at(e.notes(pat, i - 8) + x) != 0 { 202 } else { off }
+            } else if (e.at(drums + x) >> i) & 1 == 0 {
+                off
+            } else if (e.at(drums + 16 + x) >> i) & 1 == 1 {
+                198
+            } else {
+                196
+            }
+            s.tile(8 + x, y, t)
+            s.tile(8 + x, y + 1, t + 1)
+        }
+        if i == cur.y && i >= 8 && !quiet {
+            s.text(25, y, note_name(e, e.at(e.notes(pat, i - 8) + cur.x), i == 8), WHITE)
+        }
+    }
+    if error == 0 {
+        s.text(1, 28, "Z:STEP X:ACCENT SPACE:PLAY", WHITE)
+    } else {
+        s.text(1, 28, "NO AUDIO: ERROR $error         ", RED)
+    }
+    s.compose()
+    // el orden importa: lo primero que dibuja la consola queda arriba
+    for i in 0..11 {
+        if e.leds[lane_id(cur.page, i)] > 0 { s.sprite(48, lane_row(i) * 8, 6, 0) }
+    }
+    if e.play != 0 && e.vis_pat == pat {
+        s.sprite(64 + e.vis_step * 8, 26, 4, 0)
+        s.sprite(64 + e.vis_step * 8, 158, 4, 0)
+    }
+    let y = lane_row(cur.y) * 8
+    s.sprite(64 + cur.x * 8, y, 1, 1)
+    s.sprite(64 + cur.x * 8, y + 8, 2, 1)
+    let jump: u64 = if e.play != 0 && e.vis_step & 3 == 0 { 3 } else { 0 }
+    s.sprite(247, 208 - jump, 7, 2)
+    s.sprite(247, 216 - jump, 8, 2)
+}
+
+priv fn Screen.compose(mut s: Screen) {
+    for ty in 0..30 {
+        for tx in 0..32 {
+            let t = s.map[ty * 32 + tx].to_u64()
+            let at = s.map[960 + (ty / 4) * 8 + tx / 4].to_u64()
+            let p = (at >> (((ty >> 1) & 1) * 4 + ((tx >> 1) & 1) * 2)) & 3
+            for j in 0..8 {
+                for i in 0..8 {
+                    let c = s.bit(0, t, i, j)
+                    s.px[(ty * 8 + j) * W + tx * 8 + i] = s.pal[if c == 0 { 0 } else { p * 4 + c }]
+                }
+            }
+        }
+    }
+}
+
+/// Copia la pantalla a `out` en BGRA, con cada pixel repetido `k` x `k`.
+pub fn Screen.scale(s: Screen, mut out: Vec<u8>, k: u64) {
+    out.clear()
+    for y in 0..H {
+        let row = out.len()
+        for x in 0..W {
+            let c = nes_rgb(s.px[y * W + x])
+            for _i in 0..k {
+                out.push(c.to_u8())
+                out.push((c >> 8).to_u8())
+                out.push((c >> 16).to_u8())
+                out.push(255)
+            }
+        }
+        for _j in 1..k {
+            for i in 0..W * k * 4 { out.push(out[row + i]) }
+        }
+    }
+}

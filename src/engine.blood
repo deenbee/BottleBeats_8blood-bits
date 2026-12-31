@@ -1,0 +1,506 @@
+/// Motor de musica de Bottle Beats NES, portado de src/audio.asm. Trabaja sobre la misma
+/// imagen de memoria que la consola ($6000-$7FFF = guardado), asi que lee sus .sav tal cual.
+namespace beats
+
+pub const SONG: u64 = 0x6000
+const S_BPM: u64 = 0x6004
+const S_SWING: u64 = 0x6005
+const S_LEN: u64 = 0x6006
+const S_PLEN: u64 = 0x6050
+const S_MIX: u64 = 0x6070
+const S_ORDER: u64 = 0x6080
+const S_INST: u64 = 0x7920
+const S_MIX2: u64 = 0x79A0
+const S_DRUM: u64 = 0x7E20
+/// Las filas de la segunda pagina de bateria son 11 a 18.
+pub const LANE2: u64 = 11
+/// Pasos por cuadro a 60 Hz: BPM / (60 x 15).
+const BASE: u64 = 901
+
+const FX_ARP: u64 = 1
+const FX_SLD: u64 = 2
+const FX_VIB: u64 = 3
+const FX_RTG: u64 = 4
+const FX_PRB: u64 = 5
+const FX_DTY: u64 = 6
+const FX_RND: u64 = 7
+const FX_CUT: u64 = 8
+
+/// Una escritura en un registro del chip de sonido.
+@derive(Copy)
+pub struct Write { pub reg: u64, pub val: u64 }
+
+/// Una voz melodica: 0 = bajo (triangle), 1 y 2 = pulse.
+@derive(Copy)
+pub struct Voice {
+    stage: u64 = 0
+    level: u64 = 0
+    vol: u64 = 0
+    note: u64 = 0
+    inst: u64 = 0
+    fx: u64 = 0
+    par: u64 = 0
+    duty: u64 = 0
+    time: u64 = 0
+    rt: u64 = 0
+    sw: u64 = 0
+    vph: u64 = 0
+    arp: u64 = 0
+    per: u64 = 0
+    out: u64 = 0
+    gate: u64 = 0
+    last_hi: u64 = 0
+}
+
+/// Un sonido de bateria en curso, de ruido o de triangle.
+@derive(Copy)
+pub struct Hit {
+    on: bool = false
+    macro_at: u64 = 0
+    pos: u64 = 0
+    acc: u64 = 0
+    rate: u64 = 0
+    lane: u64 = 0
+    att: u64 = 0
+    color: u64 = 0
+    level: u64 = 0
+    mul: u64 = 64
+}
+
+pub struct Engine {
+    pub m: Vec<u8>
+    pub writes: Vec<Write>
+    pub leds: Vec<u64>
+    voices: Vec<Voice>
+    noise: Hit = Hit {}
+    tri: Hit = Hit {}
+    pub rng: u64 = 0x53
+    pub frame: u64 = 0
+    /// 0 = parado, 1 = patron, 2 = cancion.
+    pub play: u64 = 0
+    pub pat: u64 = 0
+    pub step: u64 = 0
+    pub pos: u64 = 0
+    pub cur_pat: u64 = 0
+    pub vis_step: u64 = 0
+    pub vis_pat: u64 = 0
+    pub mute_d: u64 = 0
+    pub mute_x: u64 = 0
+    pub mute_m: u64 = 0
+    /// Fila que suena de prueba con el secuenciador parado; 255 = ninguna.
+    pub preview: u64 = 255
+    pub preview_note: u64 = 0
+    pub preview_inst: u64 = 0
+    starting: bool = false
+    acc: u64 = 0
+    thr: u64 = 0
+    used: u64 = 0
+}
+
+pub fn Engine.new() -> Engine fails { std.Malformed } {
+    let m: Vec<u8> = Vec.filled(0x500, 0)
+    m.push_hex_decoded(beats.data.periods())?
+    while m.len() < SONG { m.push(0) }
+    m.push_hex_decoded(beats.data.techno())?
+    while m.len() < 0xC000 { m.push(0) }
+    m.push_hex_decoded(beats.data.rom())?
+    Engine { m, writes: [], leds: Vec.filled(19, 0), voices: Vec.filled(3, Voice {}) }
+}
+
+/// Empieza a sonar desde el primer paso. `song`: la cancion entera; si no, el patron elegido.
+pub fn Engine.start(mut e: Engine, song: bool) {
+    e.pos = 0
+    e.step = 0
+    e.pat = if song { e.at(S_ORDER) } else { e.cur_pat }
+    e.play = if song { 2 } else { 1 }
+    e.starting = true
+}
+
+pub fn Engine.stop(mut e: Engine) {
+    e.play = 0
+    for x in 0..3 {
+        if e.voices[x].stage != 0 { e.voices[x].stage = 3 }
+    }
+}
+
+pub fn Engine.at(e: Engine, a: u64) -> u64 { e.m[a].to_u64() }
+
+pub fn Engine.word(e: Engine, lo: u64, hi: u64) -> u64 { e.at(lo) + e.at(hi) * 256 }
+
+/// Donde empieza el patron `p`: 16 bytes de golpes, 16 de acentos y las tres voces.
+pub fn Engine.pattern(e: Engine, p: u64) -> u64 { e.word(beats.data.PAT_LO + p, beats.data.PAT_HI + p) }
+
+pub fn Engine.pattern_len(e: Engine, p: u64) -> u64 { e.at(S_PLEN + p) }
+
+pub fn Engine.bpm(e: Engine) -> u64 { e.at(S_BPM) }
+
+pub fn Engine.set_bpm(mut e: Engine, v: u64) { e.m[S_BPM] = std.num.clamp(v, 40, 250).to_u8() }
+
+/// Segunda pagina de bateria del patron `p`: 16 bytes de golpes y 16 de acentos.
+pub fn Engine.pattern2(e: Engine, p: u64) -> u64 { e.word(beats.data.PAT2_LO + p, beats.data.PAT2_HI + p) }
+
+/// Donde estan las notas de la voz `v`; despues vienen 16 instrumentos y 16 parametros.
+pub fn Engine.notes(e: Engine, p: u64, v: u64) -> u64 { e.pattern(p) + e.at(beats.data.VOFF + v) }
+
+priv fn Engine.put(mut e: Engine, reg: u64, val: u64) { e.writes.push(Write { reg, val: val & 255 }) }
+
+priv fn lfsr(v: u64) -> u64 {
+    let s = (v << 1) & 255
+    if v & 128 != 0 { s ^ 0x1D } else { s }
+}
+
+priv fn Engine.random(mut e: Engine) -> u64 {
+    let r = lfsr(e.rng) ^ (e.frame & 255)
+    e.rng = if r == 0 { 0xA7 } else { r }
+    e.rng >> 2
+}
+
+/// Un cuadro de la consola (1/60 s): deja en `writes` lo que se manda al chip.
+pub fn Engine.tick(mut e: Engine) {
+    e.writes.clear()
+    e.frame += 1
+    e.rng = lfsr(e.rng)
+    if e.play != 0 {
+        if e.starting {
+            e.starting = false
+            e.acc = 0
+            e.thr = BASE + e.at(S_SWING) * 16
+            e.do_step()
+        } else {
+            e.acc += e.bpm()
+            if e.acc >= e.thr {
+                e.acc -= e.thr
+                let sw = e.at(S_SWING) * 16
+                e.thr = if e.step & 1 == 0 { BASE + sw } else { BASE - sw }
+                e.do_step()
+            }
+        }
+    }
+    e.do_preview()
+    e.drums_out()
+    e.voice(2)
+    e.voice(1)
+    e.voice(0)
+    e.voices_out()
+    for i in 0..19 {
+        if e.leds[i] > 0 { e.leds[i] -= 1 }
+    }
+}
+
+priv fn Engine.do_preview(mut e: Engine) {
+    let x = e.preview
+    if x == 255 { return }
+    e.preview = 255
+    e.used = 0
+    if x < 8 {
+        e.drum_hit(1 << x, 255)
+    } else if x < LANE2 {
+        e.voices[x - 8].gate = 24
+        e.trig(x - 8, e.preview_note, e.preview_inst, 0)
+    } else {
+        e.drum_x(1 << (x - LANE2), 255)
+    }
+}
+
+priv fn Engine.do_step(mut e: Engine) {
+    e.used = 0
+    e.vis_step = e.step
+    e.vis_pat = e.pat
+    let p = e.pattern(e.pat)
+    let x = e.pattern2(e.pat)
+    let s = e.step
+    let hits = e.at(p + s) & (255 - e.mute_d)
+    if hits != 0 { e.drum_hit(hits, e.at(p + s + 16)) }
+    let more = e.at(x + s) & (255 - e.mute_x)
+    if more != 0 { e.drum_x(more, e.at(x + s + 16)) }
+    for k in 0..3 {
+        let v: u64 = 2 - k
+        if e.mute_m & (1 << v) == 0 {
+            let a = e.notes(e.pat, v) + s
+            e.voices[v].gate = 0
+            e.trig(v, e.at(a), e.at(a + 16), e.at(a + 32))
+        }
+    }
+    e.step += 1
+    if e.step >= e.pattern_len(e.pat) {
+        e.step = 0
+        if e.play == 2 {
+            e.pos = if e.pos + 1 < e.at(S_LEN) { e.pos + 1 } else { 0 }
+            e.pat = e.at(S_ORDER + e.pos)
+        } else {
+            e.pat = e.cur_pat
+        }
+    }
+}
+
+priv fn Engine.drum_hit(mut e: Engine, mask: u64, acc: u64) {
+    // snare en volumen 0: tampoco suena su golpe de triangle
+    let hits = if e.at(S_MIX + 1) == 15 { mask & 0xFD } else { mask }
+    for i in 0..8 {
+        if hits & (1 << i) != 0 { e.leds[i] = 6 }
+    }
+    // ruido: gana la primera fila de la lista que tenga
+    for i in 0..7 {
+        let bit = e.at(beats.data.NZ_BIT + i)
+        let y = S_DRUM + e.at(beats.data.NZ_OFF + i)
+        if bit & hits != 0 && e.at(y + 1) != 0 {
+            let u = e.at(beats.data.NZ_USE + i)
+            e.used = u
+            if (u >= 1 && u < 128) || !e.ringing() {
+                e.noise_start(y, e.at(beats.data.NZ_LANE + i), bit & hits & acc != 0)
+            }
+            break
+        }
+    }
+    for i in 0..7 {
+        let y = S_DRUM + e.at(beats.data.TR_OFF + i)
+        if e.at(beats.data.TR_BIT + i) & hits != 0 && e.at(y + 5) != 0 {
+            e.used = e.used | 2
+            e.tri_start(y, e.at(beats.data.TR_LANE + i))
+            break
+        }
+    }
+    if hits & 128 != 0 {
+        let k = e.at(S_DRUM + 57 + (if acc & 128 != 0 { 1 } else { 0 }))
+        e.put(0x15, 0x0F)
+        e.put(0x11, 64)
+        let r = e.at(beats.data.DMC_RATE + k) + e.at(S_DRUM + 62)
+        e.put(0x10, if r < 8 { 0 } else { std.num.min(r - 8, 15) })
+        e.put(0x12, e.at(beats.data.DMC_ADDR + k))
+        e.put(0x13, e.at(beats.data.DMC_LEN + k))
+        e.put(0x15, 0x1F)
+    }
+}
+
+/// Segunda pagina: cada golpe toma el ruido y el triangle si quedaron libres.
+priv fn Engine.drum_x(mut e: Engine, hits: u64, acc: u64) {
+    for i in 0..8 {
+        let bit = e.at(beats.data.X_BIT + i)
+        if bit & hits != 0 {
+            let lane = e.at(beats.data.X_LANE + i)
+            e.leds[lane] = 6
+            let y = S_DRUM + e.at(beats.data.X_OFF + i)
+            let free = if i == 0 { e.used & 1 == 0 } else { e.used & 0x81 == 0 && !e.ringing() }
+            if e.at(y + 1) != 0 && free {
+                e.used = e.used | 1
+                e.noise_start(y, lane, bit & acc != 0)
+            }
+            if e.at(y + 5) != 0 && e.used & 2 == 0 {
+                e.used = e.used | 2
+                e.tri_start(y, lane)
+            }
+        }
+    }
+}
+
+/// Todavia suena fuerte un crash: los hats no lo cortan.
+priv fn Engine.ringing(e: Engine) -> bool { e.noise.on && e.noise.lane == LANE2 + 5 && e.noise.pos < 28 }
+
+priv fn Engine.noise_start(mut e: Engine, y: u64, lane: u64, accent: bool) {
+    let s = e.at(y + 1)
+    e.noise = Hit {
+        on: true, lane, macro_at: e.word(beats.data.NMAC_LO + s, beats.data.NMAC_HI + s)
+        att: if accent { 0 } else { 3 }, color: e.at(y + 2)
+        rate: e.at(beats.data.LEN_RATE + e.at(y + 3)), level: (e.at(y + 4) * 16) & 255
+    }
+}
+
+priv fn Engine.tri_start(mut e: Engine, y: u64, lane: u64) {
+    let s = e.at(y + 5)
+    e.tri = Hit {
+        on: true, lane, macro_at: e.word(beats.data.TMAC_LO + s, beats.data.TMAC_HI + s)
+        mul: e.at(beats.data.PITCH_MUL + e.at(y + 6)), rate: e.at(beats.data.LEN_RATE + e.at(y + 7))
+    }
+}
+
+/// Avanza la forma de un golpe segun su largo: con 32, una entrada por cuadro.
+priv fn Engine.advance(e: Engine, mut h: Hit, end_at: u64) {
+    h.acc += h.rate
+    while h.acc >= 32 {
+        h.acc -= 32
+        h.pos += 2
+        if e.at(h.macro_at + h.pos + end_at) == 255 {
+            h.acc = 0
+            break
+        }
+    }
+}
+
+priv fn Engine.trig(mut e: Engine, x: u64, note: u64, inst: u64, par: u64) {
+    let fx = inst >> 4
+    if fx == FX_PRB && par & 15 < e.random() & 15 { return }
+    if note == 0 {
+        if fx != 0 {
+            e.voices[x].fx = fx
+            e.voices[x].par = par
+            if fx == FX_DTY { e.voices[x].duty = par & 3 }
+        }
+        return
+    }
+    if note == 1 {
+        if e.voices[x].stage != 0 { e.voices[x].stage = 3 }
+        return
+    }
+    let n = note - 2
+    e.leds[8 + x] = 6
+    if fx == FX_RND {
+        let r = e.random() & 7
+        while r > par & 7 { r = e.random() & 7 }
+        n += e.at(beats.data.PENTA + r)
+        if n >= 60 { n -= 12 }
+    }
+    let ins = (inst & 15) * 8
+    e.voices[x].note = n
+    e.voices[x].inst = ins
+    e.voices[x].par = par
+    e.voices[x].fx = fx
+    e.voices[x].duty = if fx == FX_DTY { par & 3 } else { e.at(S_INST + ins + 4) }
+    // slide: si ya suena, no reinicia la envolvente
+    if fx == FX_SLD && e.voices[x].stage != 0 && e.voices[x].stage != 3 { return }
+    e.voices[x].per = e.period(n)
+    e.voices[x].stage = 1
+    e.voices[x].level = 0
+    e.voices[x].time = 0
+    e.voices[x].rt = 0
+    e.voices[x].sw = 0
+    e.voices[x].vph = 0
+    e.voices[x].arp = 2
+}
+
+priv fn Engine.period(e: Engine, n: u64) -> u64 { e.word(0x500 + n, 0x580 + n) }
+
+priv fn Engine.mul(e: Engine, a: u64, b: u64) -> u64 { e.at(beats.data.MULTAB + (a & 15) * 16 + (b & 15)) }
+
+/// Actualiza volumen, duty y altura de la voz `x`.
+priv fn Engine.voice(mut e: Engine, x: u64) {
+    let v = e.voices[x]
+    if v.stage == 0 {
+        e.voices[x].vol = 0
+        return
+    }
+    let y = S_INST + v.inst
+    if v.gate != 0 {
+        v.gate -= 1
+        if v.gate == 0 { v.stage = 3 }
+    }
+    if v.fx == FX_CUT && v.time >= v.par { v.stage = 3 }
+    if v.fx == FX_RTG && v.par != 0 {
+        v.rt = (v.rt + 1) & 255
+        if v.rt == v.par {
+            v.rt = 0
+            v.level = 255
+            v.stage = 2
+        }
+    }
+    if v.time < 255 { v.time += 1 }
+    if v.stage == 1 {
+        v.level += e.at(beats.data.ATK_RATE + e.at(y))
+        if v.level >= 255 {
+            v.level = 255
+            v.stage = 2
+        }
+    } else if v.stage == 2 {
+        let sus = e.at(y + 2) * 17
+        let d = e.at(beats.data.DEC_RATE + e.at(y + 1))
+        v.level = if v.level < d { sus } else { std.num.max(v.level - d, sus) }
+    } else if v.level < 0x30 {
+        v.level = 0
+        v.stage = 0
+    } else {
+        v.level -= 0x30
+    }
+    v.vol = e.mul(15 - e.at(S_MIX + 8 + x), e.mul(e.at(y + 3), v.level >> 4))
+    let sweep = e.at(y + 5)
+    if sweep != 0 {
+        v.sw += 1
+        if v.sw > sweep {
+            v.sw = 0
+            v.duty = (v.duty + 1) & 3
+        }
+    }
+    let n = v.note
+    if v.fx == FX_ARP {
+        v.arp = if v.arp >= 2 { 0 } else { v.arp + 1 }
+        n += if v.arp == 1 { v.par >> 4 } else if v.arp == 2 { v.par & 15 } else { 0 }
+    }
+    let target = e.period(n)
+    if v.fx != FX_SLD || v.per == target {
+        v.per = target
+    } else if v.per > target {
+        v.per = if v.per < target + v.par { target } else { v.per - v.par }
+    } else {
+        v.per = std.num.min(v.per + v.par, target)
+    }
+    // el vibrato del instrumento entra con retardo
+    let depth = if v.fx == FX_VIB { v.par & 15 } else if v.time >= 12 { e.at(y + 6) } else { 0 }
+    let speed = if v.fx == FX_VIB { v.par >> 4 } else { 3 }
+    v.vph = (v.vph + speed * 8) & 255
+    let bend = e.at(beats.data.VIBTAB + (depth & 15) * 16 + (v.vph >> 4))
+    v.out = (v.per + bend + (if bend >= 128 { 0xFF00 } else { 0 }) + 0x10000 - e.at(y + 7)) & 0xFFFF
+    e.voices[x] = v
+}
+
+priv fn Engine.drums_out(mut e: Engine) {
+    if !e.noise.on { return }
+    let h = e.noise
+    let level = e.at(h.macro_at + h.pos)
+    if level == 255 {
+        e.noise.on = false
+        e.put(0x0C, 0x30)
+        return
+    }
+    let v = if level > h.att { level - h.att } else { 1 }
+    let mix = if h.lane < LANE2 { e.at(S_MIX + h.lane) } else { e.at(S_MIX2 + h.lane - LANE2) }
+    let own = e.at(beats.data.MULTAB + (v | h.level))
+    e.put(0x0C, 0x30 | e.mul(15 - mix, own))
+    let p = e.at(h.macro_at + h.pos + 1)
+    let c = (p & 15) + 8
+    e.put(0x0E, (p & 128) | (if c < h.color { 0 } else { std.num.min(c - h.color, 15) }))
+    e.put(0x0F, 0xF8)
+    e.advance(mut h, 0)
+    e.noise = h
+}
+
+priv fn Engine.voices_out(mut e: Engine) {
+    // triangle: la bateria le gana al bajo
+    let hi: Option<u64> = .None
+    if e.tri.on {
+        let h = e.tri
+        let a = h.macro_at + h.pos
+        if e.at(a + 1) == 255 {
+            e.tri.on = false
+        } else {
+            let per = std.num.min((e.word(a, a + 1) * h.mul) >> 6, 2047)
+            e.put(0x0A, per)
+            e.put(0x08, 0xFF)
+            hi = .Some(per >> 8)
+            e.advance(mut h, 1)
+            e.tri = h
+        }
+    }
+    if !e.tri.on {
+        if e.voices[0].vol == 0 {
+            e.put(0x08, 0x80)
+        } else {
+            e.put(0x08, 0xFF)
+            e.put(0x0A, e.voices[0].out)
+            hi = .Some(e.voices[0].out >> 8)
+        }
+    }
+    if hi is .Some(v) { e.put_hi(0, 0x0B, v) }
+    for k in 0..2 {
+        let v = e.voices[k + 1]
+        let r: u64 = k * 4
+        e.put(r, v.duty * 64 | 0x30 | v.vol)
+        e.put(r + 2, v.out)
+        e.put_hi(k + 1, r + 3, v.out >> 8)
+    }
+}
+
+/// La parte alta del periodo reinicia la fase: solo se escribe si cambio.
+priv fn Engine.put_hi(mut e: Engine, x: u64, reg: u64, v: u64) {
+    if v != e.voices[x].last_hi {
+        e.voices[x].last_hi = v
+        e.put(reg, v)
+    }
+}

@@ -1,0 +1,57 @@
+/// El hilo que hace sonar el motor. La ventana y el sonido comparten un `Player` con candado.
+namespace beats
+
+shareable extern service Speaker {
+    fn open(rate: u32) -> u32 = "beats_audio_open"
+    fn write(data: [i16]) -> u32 = "beats_audio_write"
+    fn close() = "beats_audio_close"
+}
+
+/// 10 ms por bloque.
+const BLOCK: u64 = 480
+
+pub struct Player {
+    pub engine: Engine
+    apu: Apu
+    clock: u64 = 0
+    pub quit: bool = false
+    pub error: u32 = 0
+}
+
+pub fn Player.new() -> Player fails { std.Malformed } {
+    let rom: Vec<u8> = []
+    rom.push_hex_decoded(beats.data.rom())?
+    Player { engine: Engine.new()?, apu: Apu.new(move rom) }
+}
+
+/// Calcula `n` muestras: 60.0988 veces por segundo le toca un cuadro al motor.
+pub fn Player.render(mut p: Player, mut out: Vec<i16>, n: u64) {
+    out.clear()
+    for _i in 0..n {
+        p.clock += 600988
+        if p.clock >= RATE * 10000 {
+            p.clock -= RATE * 10000
+            p.engine.tick()
+            for w in p.engine.writes { p.apu.write(w) }
+        }
+        let v = p.apu.sample() * 40000.0
+        out.push(std.num.clamp(v.to_i64(), -32767, 32767).to_i16())
+    }
+}
+
+pub fn play_loop(player: view Shared<Mutex<Player>>) needs { Speaker } {
+    let err = Speaker.open(RATE.to_u32())
+    let buf: Vec<i16> = Vec.with_capacity(BLOCK)
+    while err == 0 {
+        let quit = Shared.with_mutex(player) { mut p =>
+            p.render(mut buf, BLOCK)
+            p.quit
+        }
+        if quit { break }
+        err = Speaker.write(buf)
+    }
+    Speaker.close()
+    if err != 0 {
+        Shared.with_mutex(player) { mut p => p.error = err }
+    }
+}

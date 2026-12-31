@@ -1,0 +1,158 @@
+/// La ventana: muestra la pantalla de la consola y traduce mouse y teclado.
+namespace beats
+
+@derive(Copy)
+pub struct Cursor { x: u64 = 0, y: u64 = 0, page: u64 = 0 }
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Refresh
+    Play { song: bool }
+    Move { dx: u64, dy: u64 }
+    Step
+    Accent
+    Mute
+    Page
+    Bpm { up: bool }
+    Pattern { d: u64 }
+    /// Clic en un punto de la pantalla de 256 x 240.
+    Click { x: u64, y: u64 }
+}
+
+pub struct Ui {
+    pub cur: Cursor = Cursor {}
+    /// Ultima nota y ultimo instrumento de cada voz: lo que se pone en un paso vacio.
+    note: Vec<u64> = [14, 26, 26]
+    inst: Vec<u64> = [0, 1, 2]
+    /// Tamano en pantalla, en puntos.
+    pub w: f32 = 768.0
+    pub h: f32 = 720.0
+    pub rev: u64 = 0
+}
+
+priv fn flip(mut e: Engine, a: u64, bit: u64) { e.m[a] = (e.at(a) ^ bit).to_u8() }
+
+/// Pone o saca el paso bajo el cursor, como el boton A.
+priv fn step(mut u: Ui, mut e: Engine) {
+    let c = u.cur
+    if c.y < 8 {
+        let bit: u64 = 1 << c.y
+        let a = (if c.page == 0 { e.pattern(e.cur_pat) } else { e.pattern2(e.cur_pat) }) + c.x
+        flip(mut e, a, bit)
+        if e.at(a) & bit == 0 {
+            e.m[a + 16] = (e.at(a + 16) & (255 - bit)).to_u8()
+        } else if e.play == 0 {
+            e.preview = lane_id(c.page, c.y)
+        }
+        return
+    }
+    let v = c.y - 8
+    let a = e.notes(e.cur_pat, v) + c.x
+    if e.at(a) != 0 {
+        u.note[v] = e.at(a)
+        u.inst[v] = e.at(a + 16) & 15
+        for k in 0..3 { e.m[a + k * 16] = 0 }
+        return
+    }
+    e.m[a] = u.note[v].to_u8()
+    e.m[a + 16] = u.inst[v].to_u8()
+    e.m[a + 32] = 0
+    if e.play == 0 {
+        e.preview = 8 + v
+        e.preview_note = u.note[v]
+        e.preview_inst = u.inst[v]
+    }
+}
+
+priv fn accent(u: Ui, mut e: Engine) {
+    let c = u.cur
+    if c.y >= 8 { return }
+    let a = (if c.page == 0 { e.pattern(e.cur_pat) } else { e.pattern2(e.cur_pat) }) + c.x
+    if (e.at(a) >> c.y) & 1 == 1 { flip(mut e, a + 16, 1 << c.y) }
+}
+
+priv fn mute(u: Ui, mut e: Engine) {
+    let c = u.cur
+    if c.y >= 8 {
+        e.mute_m = e.mute_m ^ (1 << (c.y - 8))
+    } else if c.page == 1 {
+        e.mute_x = e.mute_x ^ (1 << c.y)
+    } else {
+        e.mute_d = e.mute_d ^ (1 << c.y)
+    }
+}
+
+priv fn toggle_play(mut e: Engine, song: bool) { if e.play != 0 { e.stop() } else { e.start(song) } }
+
+pub fn Ui.apply(mut u: Ui, mut e: Engine, msg: Msg) {
+    match msg {
+        .Refresh => {}
+        .Play(song) => toggle_play(mut e, song)
+        .Move { dx, dy } => {
+            u.cur.x = (u.cur.x + dx) % 16
+            u.cur.y = (u.cur.y + dy) % 11
+        }
+        .Step => step(mut u, mut e)
+        .Accent => accent(u, mut e)
+        .Mute => mute(u, mut e)
+        .Page => u.cur.page = 1 - u.cur.page
+        .Bpm(up) => e.set_bpm(if up { e.bpm() + 1 } else { e.bpm() - 1 })
+        .Pattern(d) => {
+            if e.play == 2 { e.play = 1 }
+            e.cur_pat = (e.cur_pat + d) % 32
+        }
+        .Click { x, y } => u.click(mut e, x / 8, y / 8)
+    }
+    // con la cancion sonando se ve el patron que suena
+    if e.play == 2 { e.cur_pat = e.vis_pat }
+}
+
+priv fn Ui.click(mut u: Ui, mut e: Engine, x: u64, y: u64) {
+    if y == 1 && x >= 25 { toggle_play(mut e, false) }
+    if y == 3 && x >= 2 && x < 5 { u.cur.page = 1 - u.cur.page }
+    for i in 0..11 {
+        if y == lane_row(i) || y == lane_row(i) + 1 {
+            if x >= 8 && x < 24 {
+                u.cur.y = i
+                u.cur.x = x - 8
+                step(mut u, mut e)
+            } else if x >= 2 && x < 7 {
+                u.cur.y = i
+                mute(u, mut e)
+            }
+        }
+    }
+}
+
+priv fn letter(mut v: ui.View<Msg>, c: u32, msg: Msg) { v.key(ui.KeyIn.Char { ch: c }, ui.Mods {}, msg) }
+
+pub fn draw(u: Ui, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Space, ui.Mods {}, .Play(false))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Play(true))
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Move { dx: 15, dy: 0 })
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Move { dx: 1, dy: 0 })
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Move { dx: 0, dy: 10 })
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Move { dx: 0, dy: 1 })
+    v.key(ui.KeyIn.Tab, ui.Mods {}, .Page)
+    v.key(ui.KeyIn.PageUp, ui.Mods {}, .Pattern(31))
+    v.key(ui.KeyIn.PageDown, ui.Mods {}, .Pattern(1))
+    letter(mut v, 'z', .Step)
+    letter(mut v, 'x', .Accent)
+    letter(mut v, 'm', .Mute)
+    letter(mut v, '+', .Bpm(true))
+    letter(mut v, '-', .Bpm(false))
+    let back = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)) })
+    v.col("page", ui.Box { style: back, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let .Some(slot) = ui.ExternalSlot.new(1) else { return }
+        v.image("nes", ui.Size { w: u.w, h: u.h }, ui.ImageId.external(slot))
+        v.on_input_masked(ui.InputMask.pointer()) { move ev =>
+            if ev.kind is .Down { .. } {
+                // el punto viene medido desde la esquina de la imagen
+                let x = ev.x * 256.0 / ev.rect.w
+                let y = ev.y * 240.0 / ev.rect.h
+                return .Send(.Click { x: x.to_u64(), y: y.to_u64() })
+            }
+            .Pass
+        }
+    }
+}

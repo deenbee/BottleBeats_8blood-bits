@@ -1,0 +1,190 @@
+/// El chip de sonido de la NES (2A03), ciclo a ciclo: dos pulse, triangle, noise y DMC.
+namespace beats
+
+pub const RATE: u64 = 48000
+const CPU: u64 = 1789773
+
+@derive(Copy)
+struct Pulse { ctl: u64 = 0, per: u64 = 0, timer: u64 = 0, seq: u64 = 0 }
+
+pub struct Apu {
+    m: Vec<u8>
+    reg: Vec<u64>
+    p1: Pulse = Pulse {}
+    p2: Pulse = Pulse {}
+    tri_per: u64 = 0
+    tri_timer: u64 = 0
+    tri_seq: u64 = 0
+    noise_timer: u64 = 0
+    lfsr: u64 = 1
+    dmc_level: u64 = 0
+    dmc_timer: u64 = 0
+    dmc_addr: u64 = 0
+    dmc_left: u64 = 0
+    dmc_bits: u64 = 0
+    dmc_byte: u64 = 0
+    frac: u64 = 0
+    low: f32 = 0.0
+    hp: f32 = 0.0
+}
+
+/// `rom`: banco $C000-$FFFF, de donde el DMC lee los samples.
+pub fn Apu.new(move rom: Vec<u8>) -> Apu { Apu { m: rom, reg: Vec.filled(24, 0) } }
+
+pub fn Apu.write(mut a: Apu, w: Write) {
+    let v = w.val
+    a.reg[w.reg] = v
+    match w.reg {
+        0 => a.p1.ctl = v
+        2 => a.p1.per = (a.p1.per & 0x700) | v
+        3 => {
+            a.p1.per = (a.p1.per & 255) | ((v & 7) << 8)
+            a.p1.seq = 0
+        }
+        4 => a.p2.ctl = v
+        6 => a.p2.per = (a.p2.per & 0x700) | v
+        7 => {
+            a.p2.per = (a.p2.per & 255) | ((v & 7) << 8)
+            a.p2.seq = 0
+        }
+        10 => a.tri_per = (a.tri_per & 0x700) | v
+        11 => a.tri_per = (a.tri_per & 255) | ((v & 7) << 8)
+        17 => a.dmc_level = v & 127
+        21 => {
+            if v & 16 == 0 {
+                a.dmc_left = 0
+            } else if a.dmc_left == 0 {
+                a.dmc_addr = a.reg[18] * 64
+                a.dmc_left = a.reg[19] * 16 + 1
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Orden de los pasos altos de cada duty, un bit por octavo.
+priv fn duty_bits(d: u64) -> u64 {
+    match d {
+        0 => 0b00000010
+        1 => 0b00000110
+        2 => 0b00011110
+        _ => 0b11111001
+    }
+}
+
+priv fn Pulse.step(mut p: Pulse) {
+    if p.timer == 0 {
+        p.timer = p.per * 2 + 1
+        p.seq = (p.seq + 1) & 7
+    } else {
+        p.timer -= 1
+    }
+}
+
+priv fn Pulse.level(p: Pulse) -> u64 {
+    if p.per < 8 || (duty_bits(p.ctl >> 6) >> p.seq) & 1 == 0 { 0 } else { p.ctl & 15 }
+}
+
+priv fn noise_period(i: u64) -> u64 {
+    match i {
+        0 => 4
+        1 => 8
+        2 => 16
+        3 => 32
+        4 => 64
+        5 => 96
+        6 => 128
+        7 => 160
+        8 => 202
+        9 => 254
+        10 => 380
+        11 => 508
+        12 => 762
+        13 => 1016
+        14 => 2034
+        _ => 4068
+    }
+}
+
+priv fn dmc_period(i: u64) -> u64 {
+    match i {
+        0 => 428
+        1 => 380
+        2 => 340
+        3 => 320
+        4 => 286
+        5 => 254
+        6 => 226
+        7 => 214
+        8 => 190
+        9 => 160
+        10 => 142
+        11 => 128
+        12 => 106
+        13 => 84
+        14 => 72
+        _ => 54
+    }
+}
+
+priv fn Apu.dmc_step(mut a: Apu) {
+    if a.dmc_timer > 0 {
+        a.dmc_timer -= 1
+        return
+    }
+    a.dmc_timer = dmc_period(a.reg[16] & 15) - 1
+    if a.dmc_bits == 0 {
+        if a.dmc_left == 0 { return }
+        a.dmc_byte = a.m[a.dmc_addr & 0x3FFF].to_u64()
+        a.dmc_addr += 1
+        a.dmc_left -= 1
+        a.dmc_bits = 8
+    }
+    if a.dmc_byte & 1 == 1 {
+        if a.dmc_level <= 125 { a.dmc_level += 2 }
+    } else if a.dmc_level >= 2 {
+        a.dmc_level -= 2
+    }
+    a.dmc_byte = a.dmc_byte >> 1
+    a.dmc_bits -= 1
+}
+
+/// Una muestra a 48 kHz: promedia los ~37 ciclos del chip que le tocan.
+pub fn Apu.sample(mut a: Apu) -> f32 {
+    a.frac += CPU
+    let n = a.frac / RATE
+    a.frac = a.frac % RATE
+    let noise_per = noise_period(a.reg[14] & 15)
+    let tap: u64 = if a.reg[14] & 128 != 0 { 6 } else { 1 }
+    let sum: f32 = 0.0
+    for _i in 0..n {
+        a.p1.step()
+        a.p2.step()
+        if a.tri_timer == 0 {
+            a.tri_timer = a.tri_per
+            if a.reg[8] & 127 != 0 && a.tri_per >= 2 { a.tri_seq = (a.tri_seq + 1) & 31 }
+        } else {
+            a.tri_timer -= 1
+        }
+        if a.noise_timer == 0 {
+            a.noise_timer = noise_per - 1
+            let bit = (a.lfsr ^ (a.lfsr >> tap)) & 1
+            a.lfsr = (a.lfsr >> 1) | (bit << 14)
+        } else {
+            a.noise_timer -= 1
+        }
+        a.dmc_step()
+        let pulses = a.p1.level() + a.p2.level()
+        let tri = if a.tri_seq < 16 { 15 - a.tri_seq } else { a.tri_seq - 16 }
+        let noise = if a.lfsr & 1 == 0 { a.reg[12] & 15 } else { 0 }
+        // mezcla no lineal del chip
+        let p: f32 = if pulses == 0 { 0.0 } else { 95.88 / (8128.0 / pulses.to_f32() + 100.0) }
+        let t = tri.to_f32() / 8227.0 + noise.to_f32() / 12241.0 + a.dmc_level.to_f32() / 22638.0
+        sum += p + (if t > 0.0 { 159.79 / (1.0 / t + 100.0) } else { 0.0 })
+    }
+    let x = sum / n.to_f32()
+    // pasa bajos de 14 kHz y pasa altos de 37 Hz, como la salida de la consola
+    a.low += (x - a.low) * 0.84
+    a.hp += (a.low - a.hp) * 0.00483
+    a.low - a.hp
+}

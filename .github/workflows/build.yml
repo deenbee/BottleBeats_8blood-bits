@@ -1,0 +1,90 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+env:
+  BLOOD_VERSION: 0.0.28
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile install.ps1
+          ./install.ps1 -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+          'C:\Program Files\LLVM\bin' >> $env:GITHUB_PATH
+      - name: Build
+        shell: bash
+        run: BLOOD_CPU=x86-64 blood build beats.main -o beats.exe
+      - name: Compare with the NES
+        shell: bash
+        run: |
+          pip install pillow
+          python tests/compare.py beats.exe
+          python tests/compare_screen.py beats.exe
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item beats.exe dist/BottleBeats.exe
+          Compress-Archive dist/BottleBeats.exe, LICENSE, README.md dist/BottleBeats-8blood-bits-windows-x86_64.zip
+          Remove-Item dist/BottleBeats.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/* }
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, os: ubuntu-22.04 }
+          - { arch: aarch64, os: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc > /dev/null
+          echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -q
+          sudo apt-get install -qy clang-20 lld-20 libasound2-dev libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev libvulkan-dev \
+            xvfb xdotool imagemagick pulseaudio pulseaudio-utils libasound2-plugins mesa-vulkan-drivers python3-pil fonts-dejavu-core
+          echo /usr/lib/llvm-20/bin >> $GITHUB_PATH
+          curl -sfL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o /tmp/install.sh
+          sh /tmp/install.sh --version $BLOOD_VERSION
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+      - name: Build the AppImage
+        run: bash packaging/linux.sh
+      - name: Compare with the NES
+        run: |
+          export LD_LIBRARY_PATH=$PWD/build/wgpu/lib
+          python3 tests/compare.py beats
+          python3 tests/compare_screen.py beats
+      - name: Open the window and record the sound
+        run: |
+          printf 'pcm.!default pulse\nctl.!default pulse\n' > ~/.asoundrc
+          timeout 90 bash tests/window_linux.sh "$PWD/dist/BottleBeats-8blood-bits-${{ matrix.arch }}.AppImage" window.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "linux-${{ matrix.arch }}", path: dist/* }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "window-${{ matrix.arch }}", path: window.png, if-no-files-found: ignore }
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-22.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Publish
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          cd dist && rm -f window.png && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "Bottle Beats 8blood-bits $GITHUB_REF_NAME" --notes-file ../docs/release.md *
