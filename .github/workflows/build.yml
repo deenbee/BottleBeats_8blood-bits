@@ -58,14 +58,17 @@ jobs:
           sh /tmp/install.sh --version $BLOOD_VERSION
           echo "$HOME/.blood/bin" >> $GITHUB_PATH
       - name: Build the AppImage
-        run: bash packaging/linux.sh
+        run: |
+          bash packaging/wgpu.sh
+          bash packaging/linux.sh
       - name: Compare with the NES
         run: |
-          export LD_LIBRARY_PATH=$PWD/build/wgpu/lib
           python3 tests/compare.py beats
           python3 tests/compare_screen.py beats
       - name: Open the window and record the sound
         run: |
+          # el AppImage tiene que andar con su propia copia de wgpu
+          sudo rm /usr/local/lib/libwgpu_native.so && sudo ldconfig
           printf 'pcm.!default pulse\nctl.!default pulse\n' > ~/.asoundrc
           timeout 90 bash tests/window_linux.sh "$PWD/dist/BottleBeats-8blood-bits-${{ matrix.arch }}.AppImage" window.png
       - uses: actions/upload-artifact@v4

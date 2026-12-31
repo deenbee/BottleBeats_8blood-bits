@@ -45,6 +45,7 @@ You need Blood 0.0.28 and Clang.
 
 ```sh
 blood build beats.main -o beats.exe      # Windows
+bash packaging/wgpu.sh                   # Linux, once: installs wgpu-native in /usr/local
 bash packaging/linux.sh                  # Linux: also makes the AppImage
 ```
 
@@ -95,6 +96,7 @@ Hacen falta Blood 0.0.28 y Clang.
 
 ```sh
 blood build beats.main -o beats.exe      # Windows
+bash packaging/wgpu.sh                   # Linux, una vez: instala wgpu-native en /usr/local
 bash packaging/linux.sh                  # Linux: arma también el AppImage
 ```
 
