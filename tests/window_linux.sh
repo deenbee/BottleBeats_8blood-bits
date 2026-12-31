@@ -15,19 +15,25 @@ for _ in $(seq 40); do win=$(xdotool search --name "Bottle Beats" 2>/dev/null | 
 [ -n "$win" ] || { echo "no abrio la ventana"; exit 1; }
 sleep 3
 xdotool windowfocus "$win" || true
+import -window "$win" "$2"          # parada, para comparar con la NES
 xdotool key space
 sleep 1
 timeout 4 parec -d beats.monitor --format=s16le --rate=48000 --channels=1 > /tmp/beats.raw || true
-import -window root "$2"
 kill -0 $app
-python3 - /tmp/beats.raw "$2" <<'P'
+python3 - /tmp/beats.raw "$2" "$(dirname "$0")/ref_stop.png" <<'P'
 import array, sys
 from PIL import Image
 a = array.array("h", open(sys.argv[1], "rb").read())
 peak = max(map(abs, a)) / 32768 if a else 0
-im = Image.open(sys.argv[2]).convert("RGB")
-red = sum(1 for p in im.getdata() if p[0] > 150 and p[1] < 80 and p[2] < 60)
-print(f"nivel grabado {peak:.3f} en {len(a) / 48000:.1f} s, pixeles rojos del titulo y del kick: {red}")
+im, ref = (Image.open(p).convert("RGB") for p in sys.argv[2:4])
+k = min(im.width / 256, im.height / 240)
+x0, y0 = (im.width - 256 * k) / 2, (im.height - 240 * k) / 2
+bad = 0
+for y in range(224):          # las dos filas de abajo son la ayuda de la PC
+    for x in range(256):
+        p, q = im.getpixel((int(x0 + (x + .5) * k), int(y0 + (y + .5) * k))), ref.getpixel((x, y))
+        bad += max(abs(m - n) for m, n in zip(p, q)) > 48
+print(f"nivel grabado {peak:.3f} en {len(a) / 48000:.1f} s; ventana {im.size}, {bad} de {256 * 224} pixeles distintos de la NES")
 assert peak > 0.05, "no sale sonido"
-assert red > 2000, "la ventana no muestra la pantalla"
+assert bad < 256 * 224 // 100, "la ventana no muestra la pantalla de la NES"
 P

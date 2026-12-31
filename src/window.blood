@@ -22,6 +22,7 @@ pub enum Msg {
 pub struct Ui {
     pub cur: Cursor = Cursor {}
     /// Ultima nota y ultimo instrumento de cada voz: lo que se pone en un paso vacio.
+    img: ui.ImageId = ui.ImageId.none()
     note: Vec<u64> = [14, 26, 26]
     inst: Vec<u64> = [0, 1, 2]
     /// Tamano en pantalla, en puntos.
@@ -143,8 +144,7 @@ pub fn draw(u: Ui, mut v: ui.View<Msg>) {
     letter(mut v, '-', .Bpm(false))
     let back = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)) })
     v.col("page", ui.Box { style: back, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        let .Some(slot) = ui.ExternalSlot.new(1) else { return }
-        v.image("nes", ui.Size { w: u.w, h: u.h }, ui.ImageId.external(slot))
+        v.image("nes", ui.Size { w: u.w, h: u.h }, u.img)
         v.on_input_masked(ui.InputMask.pointer()) { move ev =>
             if ev.kind is .Down { .. } {
                 // el punto viene medido desde la esquina de la imagen

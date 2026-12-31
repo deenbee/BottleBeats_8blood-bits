@@ -1,6 +1,6 @@
 # Abre beats.exe, prueba clics y teclas en su ventana (sin mover tu mouse), mide si sale sonido y guarda capturas.
 # Uso: powershell -ExecutionPolicy Bypass -File tests\window.ps1 [carpeta de capturas]
-param([string]$out = $env:TEMP)
+param([string]$out = $env:TEMP, [string]$exe = (Join-Path $PSScriptRoot '..\beats.exe'))
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
 using System; using System.Drawing; using System.Runtime.InteropServices;
 [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class Enumerator {}
@@ -24,7 +24,7 @@ public class W {
 '@
 [void][W]::SetProcessDPIAware()
 $quiet = [W]::Peak(600)
-$p = Start-Process (Join-Path $PSScriptRoot '..\beats.exe') -PassThru
+$p = Start-Process (Resolve-Path $exe).Path -PassThru
 $null = $p.Handle
 Start-Sleep -Seconds 2; $p.Refresh(); $h = $p.MainWindowHandle
 [void][W]::Shot($h, "$out\1_inicio.png")

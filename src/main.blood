@@ -87,11 +87,11 @@ fn run_app(play: bool) -> u8 needs { Speaker, ui.WindowHost, std.sys.Threads } f
         let k = std.num.clamp((fit * info.scale + 0.99).to_u64(), 1, 8)
         if k == zoom && shown == screen.px { continue }
         screen.scale(mut pixels, k)
-        let ok = false
-        let _ = r.with_window(1) { mut w =>
-            if ui.ExternalSlot.new(1) is .Some(slot) { ok = w.upload_external(slot, pixels, W * k, H * k, .Bgra8) }
-        }
-        if ok {
+        // upload_external no existe en Linux; la imagen comun anda en los dos sistemas
+        let img = ui.ImageId.none()
+        let _ = r.with_window(1) { mut w => img = w.replace_image(u.img, pixels, W * k, H * k) }
+        if !img.is_none() {
+            u.img = img
             zoom = k
             shown = screen.px.clone()
             r.invalidate(1)

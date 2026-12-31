@@ -166,7 +166,7 @@ priv fn Screen.compose(mut s: Screen) {
     }
 }
 
-/// Copia la pantalla a `out` en BGRA, con cada pixel repetido `k` x `k`.
+/// Copia la pantalla a `out` en RGBA, con cada pixel repetido `k` x `k`.
 pub fn Screen.scale(s: Screen, mut out: Vec<u8>, k: u64) {
     out.clear()
     for y in 0..H {
@@ -174,9 +174,9 @@ pub fn Screen.scale(s: Screen, mut out: Vec<u8>, k: u64) {
         for x in 0..W {
             let c = nes_rgb(s.px[y * W + x])
             for _i in 0..k {
-                out.push(c.to_u8())
-                out.push((c >> 8).to_u8())
                 out.push((c >> 16).to_u8())
+                out.push((c >> 8).to_u8())
+                out.push(c.to_u8())
                 out.push(255)
             }
         }
