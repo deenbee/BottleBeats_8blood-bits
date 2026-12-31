@@ -35,6 +35,16 @@ Start-Sleep -Seconds 2; $p.Refresh(); $h = $p.MainWindowHandle
 [W]::Key($h, 0xBB); [W]::Key($h, 0xBB)         # BPM +2
 [void][W]::Shot($h, "$out\2_editado.png")
 [W]::Key($h, 0x09); [void][W]::Shot($h, "$out\2b_pagina2.png"); [W]::Key($h, 0x09)
+# pestanas: con clic y con tecla
+[W]::Click($h, 236, 20); [W]::Click($h, 40, 84); [W]::Click($h, 40, 84)      # DEM: elige GLASS HOUSE y confirma
+[void][W]::Shot($h, "$out\4_dem.png")
+[W]::Key($h, 0x51); [W]::Click($h, 40 + 24, 92)                               # Q: SNG; elige una posicion
+[W]::Key($h, 0x58); [void][W]::Shot($h, "$out\5_sng.png")                    # X: patron siguiente
+[W]::Key($h, 0x74); [W]::Click($h, 124, 52); [W]::Key($h, 0x28); [W]::Key($h, 0x5A)      # F5: MIX; volumen de SNAR, baja y silencia HATC
+[W]::Key($h, 0x0D); Start-Sleep -Milliseconds 1500
+[void][W]::Shot($h, "$out\6_mix.png"); [W]::Key($h, 0x0D)
+[W]::Click($h, 44, 20); [void][W]::Shot($h, "$out\7_trk.png")                # TRK: todavia no esta
+[W]::Key($h, 0x70)                                                           # F1: SEQ
 $before = [W]::Peak(600)
 [W]::Key($h, 0x20)                             # espacio: play
 $on = [W]::Peak(2500)

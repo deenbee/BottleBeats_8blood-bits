@@ -57,7 +57,7 @@ def text(name, data):
 
 
 names = ("penta vibtab multab atk_rate dec_rate len_rate pitch_mul nmac_lo nmac_hi tmac_lo tmac_hi nz_bit nz_off nz_use nz_lane "
-         "tr_bit tr_off tr_lane x_bit x_lane x_off pat_lo pat_hi pat2_lo pat2_hi dmc_rate dmc_addr dmc_len voff notes lane_names").split()
+         "tr_bit tr_off tr_lane x_bit x_lane x_off pat_lo pat_hi pat2_lo pat2_hi dmc_rate dmc_addr dmc_len voff notes lane_names hexd").split()
 assert all(SYM[k] >= 0xC000 for k in names), [k for k in names if SYM[k] < 0xC000]
 with open(os.path.join(ROOT, "src", "data.blood"), "w", encoding="utf-8", newline="\n") as f:
     f.write("/// Generado por tools/export.py a partir del ROM de NES. No editar a mano.\nnamespace beats.data\n\n")

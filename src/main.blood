@@ -1,8 +1,8 @@
 namespace beats
 
 /// Sin argumentos abre la ventana. Para las pruebas:
-///   --dump CUADROS RNG CUADRO   los registros que manda el motor en Techno
-///   --shot CUADROS ARCHIVO      la pantalla tras esos cuadros sonando el patron, un color por byte
+///   --dump CUADROS RNG CUADRO [DEMO]             los registros que manda el motor
+///   --shot CUADROS ARCHIVO [PESTANA [cancion]]   la pantalla tras esos cuadros sonando, un color por byte
 ///   --pcm SEGUNDOS ARCHIVO      el sonido de Techno, 48 kHz, 16 bits, mono
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     provide { std.sys.Host, std.sys.Threads.Live, Speaker, ui.WindowHost } {
@@ -16,7 +16,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
             return 0
         }
         if args.len() >= 3 && args[0] == "--shot" {
-            shot(std.num.parse_u64(args[1])?, args[2])?
+            shot(if args.len() > 3 { std.num.parse_u64(args[3])? } else { 0 }, args.len() > 4, std.num.parse_u64(args[1])?, args[2])?
             return 0
         }
         run_app(args.len() >= 1 && args[0] == "--play")?
@@ -25,6 +25,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
 
 fn dump(args: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let e = Engine.new()?
+    if args.len() > 4 { e.load(std.num.parse_u64(args[4])?)? }
     e.rng = std.num.parse_u64(args[2])?
     e.frame = std.num.parse_u64(args[3])?
     let out = ""
@@ -48,12 +49,16 @@ fn pcm(secs: u64, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.M
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
 }
 
-fn shot(frames: u64, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn shot(tab: u64, song: bool, frames: u64, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let e = Engine.new()?
     let s = Screen.new()?
-    if frames > 0 { e.start(false) }
-    for _i in 0..frames { e.tick() }
-    s.draw_seq(e, Cursor {}, 0)
+    let u = Ui { tab }
+    if frames > 0 { e.start(song) }
+    for _i in 0..frames {
+        e.tick()
+        u.meters.update(e, 0)
+    }
+    s.draw(e, u, 0)
     std.sys.Fs.write(path, s.px)?
 }
 
@@ -78,7 +83,7 @@ fn run_app(play: bool) -> u8 needs { Speaker, ui.WindowHost, std.sys.Threads } f
     }, { _id, u, mut v => draw(u, mut v) }, { mut u, move msg, mut _c =>
         Shared.with_mutex(shared) { mut p => u.apply(mut p.engine, msg) }
     }) {
-        Shared.with_mutex(shared) { mut p => screen.draw_seq(p.engine, u.cur, p.error) }
+        Shared.with_mutex(shared) { mut p => screen.draw(p.engine, u, p.error) }
         let .Some(info) = r.window(1) else { continue }
         // llena la ventana; la textura va al entero siguiente, asi los pixeles quedan nitidos
         let fit = std.num.max(std.num.min(info.w / 256.0, info.h / 240.0), 0.5)

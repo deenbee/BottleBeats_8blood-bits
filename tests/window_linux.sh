@@ -19,21 +19,37 @@ import -window "$win" "$2"          # parada, para comparar con la NES
 xdotool key space
 sleep 1
 timeout 4 parec -d beats.monitor --format=s16le --rate=48000 --channels=1 > /tmp/beats.raw || true
+# clic en la pestana DEM de la barra
+eval "$(xdotool getwindowgeometry --shell "$win" | grep -E '^(WIDTH|HEIGHT)=')"
+read -r cx cy < <(python3 -c "k=min($WIDTH/256,$HEIGHT/240); print(int(($WIDTH-256*k)/2+236*k), int(($HEIGHT-240*k)/2+20*k))")
+xdotool mousemove --window "$win" "$cx" "$cy" click 1
+sleep 1
+import -window "$win" "${2%.png}_dem.png"
 kill -0 $app
-python3 - /tmp/beats.raw "$2" "$(dirname "$0")/ref_stop.png" <<'P'
+python3 - /tmp/beats.raw "$2" "$(dirname "$0")" <<'P'
 import array, sys
 from PIL import Image
 a = array.array("h", open(sys.argv[1], "rb").read())
 peak = max(map(abs, a)) / 32768 if a else 0
-im, ref = (Image.open(p).convert("RGB") for p in sys.argv[2:4])
-k = min(im.width / 256, im.height / 240)
-x0, y0 = (im.width - 256 * k) / 2, (im.height - 240 * k) / 2
-bad = 0
-for y in range(224):          # las dos filas de abajo son la ayuda de la PC
-    for x in range(256):
-        p, q = im.getpixel((int(x0 + (x + .5) * k), int(y0 + (y + .5) * k))), ref.getpixel((x, y))
-        bad += max(abs(m - n) for m, n in zip(p, q)) > 48
-print(f"nivel grabado {peak:.3f} en {len(a) / 48000:.1f} s; ventana {im.size}, {bad} de {256 * 224} pixeles distintos de la NES")
+
+
+def bad(shot, ref, rows):
+    """Pixeles de la ventana distintos de la captura de la NES, en esas filas de mosaicos."""
+    im, ref = Image.open(shot).convert("RGB"), Image.open(ref).convert("RGB")
+    k = min(im.width / 256, im.height / 240)
+    x0, y0, n = (im.width - 256 * k) / 2, (im.height - 240 * k) / 2, 0
+    for y in range(rows * 8):
+        for x in range(256):
+            p, q = im.getpixel((int(x0 + (x + .5) * k), int(y0 + (y + .5) * k))), ref.getpixel((x, y))
+            n += max(abs(m - n) for m, n in zip(p, q)) > 48
+    return n
+
+
+shot, here = sys.argv[2], sys.argv[3]
+seq = bad(shot, here + "/ref_stop.png", 28)
+dem = bad(shot[:-4] + "_dem.png", here + "/ref_demo_play.png", 16)
+print(f"nivel grabado {peak:.3f} en {len(a) / 48000:.1f} s; distintos de la NES: SEQ {seq} de 57344 pixeles, DEM tras el clic {dem} de 32768")
 assert peak > 0.05, "no sale sonido"
-assert bad < 256 * 224 // 100, "la ventana no muestra la pantalla de la NES"
+assert seq < 500, "la ventana no muestra la pantalla de la NES"
+assert dem < 300, "el clic en la pestana DEM no anduvo"
 P

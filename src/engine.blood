@@ -3,12 +3,12 @@
 namespace beats
 
 pub const SONG: u64 = 0x6000
-const S_BPM: u64 = 0x6004
-const S_SWING: u64 = 0x6005
-const S_LEN: u64 = 0x6006
-const S_PLEN: u64 = 0x6050
-const S_MIX: u64 = 0x6070
-const S_ORDER: u64 = 0x6080
+pub const S_BPM: u64 = 0x6004
+pub const S_SWING: u64 = 0x6005
+pub const S_LEN: u64 = 0x6006
+pub const S_PLEN: u64 = 0x6050
+pub const S_MIX: u64 = 0x6070
+pub const S_ORDER: u64 = 0x6080
 const S_INST: u64 = 0x7920
 const S_MIX2: u64 = 0x79A0
 const S_DRUM: u64 = 0x7E20
@@ -84,6 +84,7 @@ pub struct Engine {
     pub cur_pat: u64 = 0
     pub vis_step: u64 = 0
     pub vis_pat: u64 = 0
+    pub vis_pos: u64 = 0
     pub mute_d: u64 = 0
     pub mute_x: u64 = 0
     pub mute_m: u64 = 0
@@ -95,6 +96,9 @@ pub struct Engine {
     acc: u64 = 0
     thr: u64 = 0
     used: u64 = 0
+    /// Lo que muestran los vumetros: volumen del ruido y cuadros que le quedan al sample.
+    noise_vol: u64 = 0
+    smpl_time: u64 = 0
 }
 
 pub fn Engine.new() -> Engine fails { std.Malformed } {
@@ -105,6 +109,34 @@ pub fn Engine.new() -> Engine fails { std.Malformed } {
     while m.len() < 0xC000 { m.push(0) }
     m.push_hex_decoded(beats.data.rom())?
     Engine { m, writes: [], leds: Vec.filled(19, 0), voices: Vec.filled(3, Voice {}) }
+}
+
+/// Reemplaza la cancion por la demo `i`, como al cargarla en la consola.
+pub fn Engine.load(mut e: Engine, i: u64) fails { std.Malformed } {
+    let d: Vec<u8> = []
+    d.push_hex_decoded(beats.demos.song(i))?
+    let a = SONG
+    let k: u64 = 0
+    while k < d.len() {
+        if d[k] != 0 {
+            e.m[a] = d[k]
+            a += 1
+            k += 1
+            continue
+        }
+        for _z in 0..d[k + 1].to_u64() {
+            e.m[a] = 0
+            a += 1
+        }
+        k += 2
+    }
+    e.stop()
+    e.mute_d = 0
+    e.mute_x = 0
+    e.mute_m = 0
+    e.cur_pat = 0
+    e.vis_pat = 0
+    e.vis_pos = 0
 }
 
 /// Empieza a sonar desde el primer paso. `song`: la cancion entera; si no, el patron elegido.
@@ -176,6 +208,7 @@ pub fn Engine.tick(mut e: Engine) {
             }
         }
     }
+    if e.smpl_time > 0 { e.smpl_time -= 1 }
     e.do_preview()
     e.drums_out()
     e.voice(2)
@@ -206,6 +239,7 @@ priv fn Engine.do_step(mut e: Engine) {
     e.used = 0
     e.vis_step = e.step
     e.vis_pat = e.pat
+    e.vis_pos = e.pos
     let p = e.pattern(e.pat)
     let x = e.pattern2(e.pat)
     let s = e.step
@@ -269,6 +303,7 @@ priv fn Engine.drum_hit(mut e: Engine, mask: u64, acc: u64) {
         e.put(0x12, e.at(beats.data.DMC_ADDR + k))
         e.put(0x13, e.at(beats.data.DMC_LEN + k))
         e.put(0x15, 0x1F)
+        e.smpl_time = 8
     }
 }
 
@@ -452,13 +487,30 @@ priv fn Engine.drums_out(mut e: Engine) {
     let v = if level > h.att { level - h.att } else { 1 }
     let mix = if h.lane < LANE2 { e.at(S_MIX + h.lane) } else { e.at(S_MIX2 + h.lane - LANE2) }
     let own = e.at(beats.data.MULTAB + (v | h.level))
-    e.put(0x0C, 0x30 | e.mul(15 - mix, own))
+    e.noise_vol = e.mul(15 - mix, own)
+    e.put(0x0C, 0x30 | e.noise_vol)
     let p = e.at(h.macro_at + h.pos + 1)
     let c = (p & 15) + 8
     e.put(0x0E, (p & 128) | (if c < h.color { 0 } else { std.num.min(c - h.color, 15) }))
     e.put(0x0F, 0xF8)
     e.advance(mut h, 0)
     e.noise = h
+}
+
+/// Volumen de 0 a 15 de cada fila que se ve en la pagina `page`.
+pub fn Engine.levels(e: Engine, page: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.filled(11, 0)
+    let first: u64 = if page == 1 { LANE2 } else { 0 }
+    if e.noise.on && e.noise.lane >= first && e.noise.lane < first + 8 { v[e.noise.lane - first] = e.noise_vol }
+    if e.tri.on {
+        if e.tri.lane >= first && e.tri.lane < first + 8 { v[e.tri.lane - first] = 13 }
+    } else if e.voices[0].vol != 0 {
+        v[8] = 13
+    }
+    if e.smpl_time > 0 && page == 0 { v[7] = 15 }
+    v[9] = e.voices[1].vol
+    v[10] = e.voices[2].vol
+    v
 }
 
 priv fn Engine.voices_out(mut e: Engine) {

@@ -9,8 +9,14 @@ pub enum Msg {
     Refresh
     Play { song: bool }
     Move { dx: u64, dy: u64 }
+    /// Boton A: paso, silenciar, bajar un valor o cargar, segun la pestana.
     Step
+    /// Boton B: acento, solo o subir un valor.
     Accent
+    Tab { i: u64 }
+    TabBy { d: u64 }
+    Note { d: u64 }
+    End
     Mute
     Page
     Bpm { up: bool }
@@ -25,6 +31,15 @@ pub struct Ui {
     img: ui.ImageId = ui.ImageId.none()
     note: Vec<u64> = [14, 26, 26]
     inst: Vec<u64> = [0, 1, 2]
+    /// Pestana elegida y cursor de cada una.
+    pub tab: u64 = 0
+    pub mix: u64 = 0
+    pub song_x: u64 = 0
+    pub song_y: u64 = 0
+    pub demo: u64 = 0
+    /// Cargar una demo: 0 = nada, 1 = pide confirmar, 2 = cargada.
+    pub confirm: u64 = 0
+    pub meters: Meters = Meters {}
     /// Tamano en pantalla, en puntos.
     pub w: f32 = 768.0
     pub h: f32 = 720.0
@@ -73,7 +88,7 @@ priv fn accent(u: Ui, mut e: Engine) {
 }
 
 priv fn mute(u: Ui, mut e: Engine) {
-    let c = u.cur
+    let c = Cursor { page: u.cur.page, y: if u.tab == MIX { u.mix } else { u.cur.y } }
     if c.y >= 8 {
         e.mute_m = e.mute_m ^ (1 << (c.y - 8))
     } else if c.page == 1 {
@@ -87,15 +102,31 @@ priv fn toggle_play(mut e: Engine, song: bool) { if e.play != 0 { e.stop() } els
 
 pub fn Ui.apply(mut u: Ui, mut e: Engine, msg: Msg) {
     match msg {
-        .Refresh => {}
-        .Play(song) => toggle_play(mut e, song)
-        .Move { dx, dy } => {
-            u.cur.x = (u.cur.x + dx) % 16
-            u.cur.y = (u.cur.y + dy) % 11
+        .Refresh => {
+            if u.tab == MIX { u.meters.update(e, u.cur.page) }
         }
-        .Step => step(mut u, mut e)
-        .Accent => accent(u, mut e)
-        .Mute => mute(u, mut e)
+        .Tab(i) => u.go(i)
+        .TabBy(d) => u.go((u.tab + d) % 9)
+        .Note(d) => if u.tab == SEQ { change_note(mut u, mut e, d) }
+        .End => if u.tab == SNG && u.song_y >= 4 { e.m[S_LEN] = (song_pos(u) + 1).to_u8() }
+        .Play(song) => toggle_play(mut e, song || u.tab == SNG)
+        .Move { dx, dy } => {
+            u.move_by(mut e, dx, dy)
+        }
+        .Step => match u.tab {
+            SEQ => step(mut u, mut e)
+            MIX => mute(u, mut e)
+            SNG => change(u, mut e, false, 1)
+            DEM => u.load(mut e)
+            _ => {}
+        }
+        .Accent => match u.tab {
+            SEQ => accent(u, mut e)
+            MIX => solo(u, mut e)
+            SNG => change(u, mut e, true, 1)
+            _ => {}
+        }
+        .Mute => if u.tab == SEQ || u.tab == MIX { mute(u, mut e) }
         .Page => u.cur.page = 1 - u.cur.page
         .Bpm(up) => e.set_bpm(if up { e.bpm() + 1 } else { e.bpm() - 1 })
         .Pattern(d) => {
@@ -109,11 +140,37 @@ pub fn Ui.apply(mut u: Ui, mut e: Engine, msg: Msg) {
 }
 
 priv fn Ui.click(mut u: Ui, mut e: Engine, x: u64, y: u64) {
-    if y == 1 && x >= 25 { toggle_play(mut e, false) }
+    if y == 1 && x >= 25 { toggle_play(mut e, u.tab == SNG || u.tab == DEM) }
+    if y == 2 && x >= 1 {
+        // la barra entera responde, tambien el hueco entre nombres
+        u.go(std.num.min((x - 1) / 4, 7) + first_tab(u.tab))
+        return
+    }
+    if u.tab == SNG {
+        u.click_song(mut e, x, y)
+        return
+    }
+    if u.tab == DEM {
+        let i = u.demo / 8 * 8 + y - std.num.min(y, 5)
+        if y == 4 {
+            u.move_by(mut e, if u.demo / 8 * 8 + 8 < beats.demos.COUNT { 1 } else { 15 }, 0)
+        } else if y >= 5 && y < 13 && i < beats.demos.COUNT {
+            if i != u.demo { u.confirm = 0 }
+            u.demo = i
+            u.load(mut e)
+        }
+        return
+    }
+    if u.tab != SEQ && u.tab != MIX { return }
     if y == 3 && x >= 2 && x < 5 { u.cur.page = 1 - u.cur.page }
     for i in 0..11 {
         if y == lane_row(i) || y == lane_row(i) + 1 {
-            if x >= 8 && x < 24 {
+            if u.tab == MIX {
+                u.mix = i
+                if x >= 2 && x < 6 { mute(u, mut e) }
+                let lane = lane_id(u.cur.page, i)
+                if x >= 10 && x < 26 && !fixed(lane) { e.m[mix_at(lane)] = (25 - x).to_u8() }
+            } else if x >= 8 && x < 24 {
                 u.cur.y = i
                 u.cur.x = x - 8
                 step(mut u, mut e)
@@ -122,6 +179,131 @@ priv fn Ui.click(mut u: Ui, mut e: Engine, x: u64, y: u64) {
                 mute(u, mut e)
             }
         }
+    }
+}
+
+pub fn Ui.go(mut u: Ui, i: u64) {
+    u.tab = i
+    u.confirm = 0
+}
+
+/// Flechas. Para ir atras se suma el largo menos uno: `dx` es 1 o 15, `dy` es 1 o 10.
+priv fn Ui.move_by(mut u: Ui, mut e: Engine, dx: u64, dy: u64) {
+    match u.tab {
+        SEQ => {
+            u.cur.x = (u.cur.x + dx) % 16
+            u.cur.y = (u.cur.y + dy) % 11
+        }
+        MIX => {
+            u.mix = (u.mix + dy) % 11
+            let lane = lane_id(u.cur.page, u.mix)
+            if dx == 0 || fixed(lane) { return }
+            let v = e.at(mix_at(lane))
+            if dx == 1 && v > 0 { e.m[mix_at(lane)] = (v - 1).to_u8() }
+            if dx == 15 && v < 15 { e.m[mix_at(lane)] = (v + 1).to_u8() }
+        }
+        SNG => {
+            u.song_y = (u.song_y + (if dy == 10 { 19 } else { dy })) % 20
+            u.song_x = (u.song_x + dx) % 8
+        }
+        DEM => {
+            u.confirm = 0
+            let n = beats.demos.COUNT
+            if dy != 0 { u.demo = (u.demo + (if dy == 10 { n - 1 } else { 1 })) % n }
+            if dx == 1 && u.demo / 8 * 8 + 8 < n { u.demo = std.num.min(u.demo + 8, n - 1) }
+            if dx == 15 {
+                if u.demo >= 8 { u.demo -= 8 }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// La primera vez pide confirmar, porque reemplaza la cancion.
+priv fn Ui.load(mut u: Ui, mut e: Engine) {
+    if u.confirm != 1 {
+        u.confirm = 1
+        return
+    }
+    // las demos vienen dentro del programa: si alguna estuviera danada, la cancion no se da por cargada
+    u.confirm = try {
+        e.load(u.demo)?
+        2
+    } catch {
+        std.Malformed { .. } => 0
+    }
+}
+
+priv fn song_pos(u: Ui) -> u64 { (u.song_y - std.num.min(u.song_y, 4)) * 8 + u.song_x }
+
+/// SNG: cambia el valor o el patron bajo el cursor.
+priv fn change(u: Ui, mut e: Engine, up: bool, by: u64) {
+    if u.song_y >= 4 {
+        let a = S_ORDER + song_pos(u)
+        e.m[a] = ((e.at(a) + (if up { by } else { 32 - by })) & 31).to_u8()
+        return
+    }
+    let low: u64 = match u.song_y {
+        0 => 40
+        1 => 0
+        _ => 1
+    }
+    let high: u64 = match u.song_y {
+        0 => 250
+        1 => 15
+        2 => 128
+        _ => 16
+    }
+    let a = song_param(e, u.song_y)
+    let v = e.at(a)
+    e.m[a] = std.num.clamp(if up { v + by } else { v - std.num.min(v, by) }, low, high).to_u8()
+}
+
+/// Clic en SNG: elige; si ya estaba elegido, sube uno.
+priv fn Ui.click_song(mut u: Ui, mut e: Engine, x: u64, y: u64) {
+    if y >= 4 && y < 8 && x >= 8 && x < 11 {
+        if u.song_y == y - 4 { change(u, mut e, true, 1) }
+        u.song_y = y - 4
+    } else if y >= 9 && y < 25 && x >= 5 && x < 29 {
+        let c = (x - 5) / 3
+        if u.song_y == y - 5 && u.song_x == c { change(u, mut e, true, 1) }
+        u.song_y = y - 5
+        u.song_x = c
+    }
+}
+
+/// Deja sonando solo la fila elegida; si ya estaba asi, vuelven todas.
+priv fn solo(u: Ui, mut e: Engine) {
+    let d: u64 = 255
+    let x: u64 = 255
+    let m: u64 = 7
+    if u.mix >= 8 {
+        m = 7 ^ (1 << (u.mix - 8))
+    } else if u.cur.page == 1 {
+        x = 255 ^ (1 << u.mix)
+    } else {
+        d = 255 ^ (1 << u.mix)
+    }
+    let same = e.mute_d == d && e.mute_x == x && e.mute_m == m
+    e.mute_d = if same { 0 } else { d }
+    e.mute_x = if same { 0 } else { x }
+    e.mute_m = if same { 0 } else { m }
+}
+
+/// Sube o baja la nota bajo el cursor en bajo y synths, y la hace oir.
+priv fn change_note(mut u: Ui, mut e: Engine, d: u64) {
+    if u.cur.y < 8 { return }
+    let v = u.cur.y - 8
+    let a = e.notes(e.cur_pat, v) + u.cur.x
+    let n = e.at(a)
+    if n < 2 { return }
+    let to = std.num.clamp(n + d, 3, 62) - 1
+    e.m[a] = to.to_u8()
+    u.note[v] = to
+    if e.play == 0 {
+        e.preview = 8 + v
+        e.preview_note = to
+        e.preview_inst = e.at(a + 16) & 15
     }
 }
 
@@ -140,6 +322,12 @@ pub fn draw(u: Ui, mut v: ui.View<Msg>) {
     letter(mut v, 'z', .Step)
     letter(mut v, 'x', .Accent)
     letter(mut v, 'm', .Mute)
+    letter(mut v, 'q', .TabBy(8))
+    letter(mut v, 'w', .TabBy(1))
+    letter(mut v, 'a', .Note(0))
+    letter(mut v, 's', .Note(2))
+    letter(mut v, 'e', .End)
+    for i in 0..9 { v.key(ui.KeyIn.F { n: (i + 1).to_u8() }, ui.Mods {}, .Tab(i)) }
     letter(mut v, '+', .Bpm(true))
     letter(mut v, '-', .Bpm(false))
     let back = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)) })

@@ -32,6 +32,7 @@ pub const DMC_LEN: u64 = 0xFEA1
 pub const VOFF: u64 = 0xCD85
 pub const NOTES: u64 = 0xCE59
 pub const LANE_NAMES: u64 = 0xCE71
+pub const HEXD: u64 = 0xCE40
 
 /// Banco fijo del ROM ($C000-$FFFF): tablas, macros de bateria y samples.
 pub fn rom() -> str {

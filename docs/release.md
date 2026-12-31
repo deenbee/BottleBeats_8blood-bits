@@ -1,10 +1,11 @@
 First test version: Bottle Beats NES rewritten in the Blood programming language, for Windows and Linux.
 
-- The NES sound engine and an emulated 2A03 chip. In the Techno demo the engine writes the same values to the sound chip as the console
-- The SEQ tab with the NES graphics: both drum pages, bass and two synths
-- Mouse and keyboard
+- The NES sound engine and an emulated 2A03 chip. In the 17 built-in songs the engine writes the same values to the sound chip as the console
+- SEQ: both drum pages, bass and two synths
+- DEM: the 17 songs of the NES version. MIX: volume, mute, solo and meters. SNG: tempo, swing, length and pattern order
+- Mouse and keyboard. Change tab with Q and W, F1 to F9, or a click
 
-Not there yet: the other tabs, the rest of the demos, the games, and saving. **Your changes are lost when you close the program.**
+Not there yet: TRK, ROL, SYN, LIV, the games, and saving. **Your changes are lost when you close the program.**
 
 | File | For |
 |---|---|

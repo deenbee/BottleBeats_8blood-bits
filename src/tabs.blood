@@ -1,0 +1,165 @@
+/// Las pestanas MIX, SNG y DEM.
+namespace beats
+
+pub const SEQ: u64 = 0
+pub const MIX: u64 = 4
+pub const LIV: u64 = 5
+pub const SNG: u64 = 6
+pub const DEM: u64 = 7
+
+pub fn tab_name(i: u64) -> str {
+    match i {
+        0 => "SEQ"
+        1 => "TRK"
+        2 => "ROL"
+        3 => "SYN"
+        4 => "MIX"
+        5 => "LIV"
+        6 => "SNG"
+        7 => "DEM"
+        _ => "GAM"
+    }
+}
+
+/// Las filas cuyo canal no tiene volumen en el chip: triangle y samples.
+pub fn fixed(lane: u64) -> bool {
+    match lane {
+        0 | 5 | 7 | 8 | 12 | 13 | 14 | 18 => true
+        _ => false
+    }
+}
+
+/// Donde guarda la cancion la atenuacion de una fila (0 = volumen maximo).
+pub fn mix_at(lane: u64) -> u64 { if lane < LANE2 { S_MIX + lane } else { S_MIX2 + lane - LANE2 } }
+
+priv fn dec3(v: u64) -> str { "${v / 100}${v / 10 % 10}${v % 10}" }
+
+priv fn pat_name(p: u64) -> str {
+    let out = ""
+    std.text.push_byte(mut out, (65 + p / 8).to_u8() & 127)
+    std.text.push_u64(mut out, p % 8 + 1)
+    out
+}
+
+/// Vumetros: suben de golpe, bajan de a poco y el pico queda un rato.
+pub struct Meters {
+    pub vu: Vec<u64> = Vec.filled(11, 0)
+    pub peak: Vec<u64> = Vec.filled(11, 0)
+    hold: Vec<u64> = Vec.filled(11, 0)
+}
+
+pub fn Meters.update(mut m: Meters, e: Engine, page: u64) {
+    let now = e.levels(page)
+    for i in 0..11 {
+        let v = if now[i] == 0 { 0 } else { now[i] + 1 }
+        if v > m.vu[i] {
+            m.vu[i] = v
+        } else if v < m.vu[i] && e.frame & 1 == 0 {
+            m.vu[i] -= 1
+        }
+        if m.vu[i] >= m.peak[i] {
+            m.peak[i] = m.vu[i]
+            m.hold[i] = 30
+        } else if m.hold[i] > 0 {
+            m.hold[i] -= 1
+        } else {
+            m.hold[i] = 4
+            m.peak[i] -= 1
+        }
+    }
+}
+
+pub fn Screen.draw_mix(mut s: Screen, e: Engine, u: Ui) {
+    for i in 0..64 { s.map[960 + i] = s.mix_colors[i] }
+    let page = u.cur.page
+    s.text(2, 3, if page == 0 { "1/2" } else { "2/2" }, WHITE)
+    for i in 0..11 {
+        let y = lane_row(i)
+        let lane = lane_id(page, i)
+        s.lane_label(e, page, i)
+        if muted(e, page, i) { s.text(27, y, "MUTE", RED) }
+        for k in 0..16 {
+            s.tile(10 + k, y, if k < u.meters.vu[i] { 206 } else if k + 1 == u.meters.peak[i] { 207 } else { 205 })
+        }
+        if fixed(lane) {
+            s.text(7, y, "-", GRAY)
+            continue
+        }
+        let v = 15 - e.at(mix_at(lane))
+        s.tile(7, y, e.at(beats.data.HEXD + v) - 32)
+        for k in 0..16 { s.tile(10 + k, y + 1, if k == v { 209 } else { 208 }) }
+    }
+    s.compose()
+    s.sprite(6, lane_row(u.mix) * 8, 5, 1)
+}
+
+/// Lo que se edita arriba en SNG: tempo, swing, largo y pasos del patron.
+pub fn song_param(e: Engine, i: u64) -> u64 {
+    match i {
+        0 => S_BPM
+        1 => S_SWING
+        2 => S_LEN
+        _ => S_PLEN + e.cur_pat
+    }
+}
+
+pub fn Screen.draw_song(mut s: Screen, e: Engine, u: Ui) {
+    for i in 0..4 {
+        let name = match i {
+            0 => "BPM"
+            1 => "SWING"
+            2 => "LENGTH"
+            _ => "STEPS"
+        }
+        s.text(1, 4 + i, name, WHITE)
+        s.text(8, 4 + i, dec3(e.at(song_param(e, i))), RED)
+    }
+    s.text(12, 4, "60 HZ", WHITE)
+    s.text(12, 7, "IN PAT ${pat_name(e.cur_pat)}", WHITE)
+    let len = e.at(S_LEN)
+    for r in 0..16 {
+        s.text(1, 9 + r, dec3(r * 8 + 1), if r * 8 < len { WHITE } else { GRAY })
+        for c in 0..8 {
+            let p = r * 8 + c
+            if p < len {
+                s.text(5 + c * 3, 9 + r, pat_name(e.at(S_ORDER + p)), WHITE)
+            } else {
+                s.text(5 + c * 3, 9 + r, "--", GRAY)
+            }
+        }
+    }
+    s.compose()
+    // la marca verde de lo que suena va debajo del cursor
+    if e.play == 2 {
+        let x = (e.vis_pos % 8 * 3 + 5) * 8
+        let y = e.vis_pos / 8 * 8 + 73
+        s.sprite(x, y, 3, 0)
+        s.sprite(x + 8, y, 3, 0)
+    }
+    if u.song_y < 4 {
+        for k in 0..3 { s.sprite(64 + k * 8, u.song_y * 8 + 33, 3, 1) }
+    } else {
+        for k in 0..2 { s.sprite((u.song_x * 3 + 5 + k) * 8, u.song_y * 8 + 41, 3, 1) }
+    }
+}
+
+pub fn Screen.draw_demo(mut s: Screen, u: Ui) {
+    let page = u.demo / 8
+    s.text(1, 4, "PAGE ${page + 1} OF ${(beats.demos.COUNT + 7) / 8}  L/R: CHANGE", WHITE)
+    for i in 0..8 {
+        if page * 8 + i < beats.demos.COUNT { s.text(3, 5 + i, beats.demos.title(page * 8 + i), WHITE) }
+    }
+    s.text(1, 16, match u.confirm {
+        0 => "THE SONG IN MEMORY IS REPLACED"
+        1 => "SURE? PRESS Z OR CLICK AGAIN"
+        _ => "LOADED! PRESS ENTER TO PLAY"
+    }, RED)
+    let info: Vec<str> = [
+        "SPACE         PLAY PATTERN", "ENTER         PLAY SONG", "Q W  F1-F9    CHANGE TAB"
+        "PGUP PGDN     CHANGE PATTERN", "M             MUTE TRACK", "TAB           DRUM PAGE", "+ -           TEMPO"
+        "CLOSING LOSES YOUR CHANGES"
+    ]
+    for i in 0..8 { s.text(1, 18 + i, info[i], WHITE) }
+    s.compose()
+    s.sprite(12, u.demo % 8 * 8 + 40, 5, 1)
+}
