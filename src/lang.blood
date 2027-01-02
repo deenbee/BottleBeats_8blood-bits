@@ -21,6 +21,7 @@ pub fn spanish(t: str) -> str {
         "GAMES" => "JUEGOS"
         "OPTIONS" => "OPCIONES"
         "KEYS" => "TECLAS"
+        "STEREO" => "ESTEREO"
         "SKIN" => "COLORES"
         "VOLUME" => "VOLUMEN"
         "PROJECT" => "PROYECTO"

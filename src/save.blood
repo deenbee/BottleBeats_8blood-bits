@@ -35,6 +35,7 @@ pub fn snapshot(e: Engine, skin: u64) -> Vec<u8> {
     text.push_str(line)
     text.push_str("\naudio ${e.volume} ${e.buffer}")
     text.push_str("\nlang ${e.lang}")
+    text.push_str("\nstereo ${e.stereo}")
     let mixer = "\nlevels ${e.lmute}"
     for v in e.levels { mixer.push(" $v") }
     text.push_str(mixer)
@@ -67,6 +68,7 @@ pub fn restore(mut e: Engine, data: Vec<u8>) -> u64 {
                 std.Overflow { .. } => {}
             }
         }
+        if words.len() == 2 && words[0] == "stereo" { e.stereo = if words[1] == "1" { 1 } else { 0 } }
         if words.len() == 2 && words[0] == "lang" { e.lang = if words[1] == "1" { 1 } else { 0 } }
         if words.len() == 3 && words[0] == "audio" {
             try {
@@ -175,8 +177,10 @@ pub fn open_project(mut e: Engine, data: Vec<u8>, skin: u64) -> Option<u64> {
             e.stop()
             // el idioma es de quien usa el programa, no del proyecto
             let lang = e.lang
+            let stereo = e.stereo
             let colors = restore(mut e, data)
             e.lang = lang
+            e.stereo = stereo
             return .Some(colors)
         }
     }

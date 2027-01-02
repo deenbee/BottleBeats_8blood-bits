@@ -18,7 +18,7 @@
 | <img src="docs/beats.png" width="260"><br>**BEATS 1**: sample sequencer | <img src="docs/synth.png" width="260"><br>**BB SYNTH**: two step synths | <img src="docs/lfo.png" width="260"><br>**LFO**: 8 LFOs and 4 envelopes |
 | <img src="docs/live.png" width="260"><br>**LIVE**: pads and effects | <img src="docs/race.png" width="260"><br>**Bottle Racer**: coast | <img src="docs/night.png" width="260"><br>**Bottle Racer**: downtown at night |
 
-**Blood Edit 0.9** is a test version. It has everything in the NES version and adds, from [Bottle Beats mini](https://github.com/deenbee/BottleBeats) and the other consoles:
+**Blood Edit 0.9.1** is a test version. It has everything in the NES version and adds, from [Bottle Beats mini](https://github.com/deenbee/BottleBeats) and the other consoles:
 
 - **BEATS 1 / BEATS 2 / SAMPLER**: the two sample sequencers and the four tracker tracks, with the original samples. Five drum banks in BEATS 1: 808, 909, C64, SNES and Master System
 - **BB SYNTH / LFO**: both synths, 8 LFOs and 4 drawable envelopes. M puts an LFO or envelope on a control
@@ -27,7 +27,7 @@
 - Per channel in BEATS 1 and 2 (page CHANNEL SOUND): solo, reverb, lo-fi tape and its own sound, a `.wav` or a Drum Synth hit. BEATS 2 also has random notes
 - English or Spanish screen (OPTIONS)
 - **DEMOS**: the NES songs, four songs from Bottle Beats mini and a remix of each NES song
-- **OPTIONS**: six skins, volume, buffer size, and saving and opening projects
+- **OPTIONS**: six skins, volume, buffer size, stereo, and saving and opening projects
 - **KEYS**: every shortcut; click a line to use it
 - Bottle Racer with five starting tracks, forks, night, city and snow
 
@@ -55,6 +55,8 @@ The arrows are the D-pad, **Z** is button A and **X** is button B. Hold X and pr
 With the mouse you can click tabs, steps, notes, faders, lists and menus, the pattern and tempo at the top, and the help line at the bottom. To change a number, hold the button on it and drag up or down. **ABOUT**, at the bottom of the tab column, has the credits and links.
 
 **LIV.** A pattern you launch starts when the current one ends. Hold X to repeat the last 1, 2, 4 or 8 steps (the arrows choose how many). The bottom row has four effects, each from 0 to 4: echo, reverb, low-pass filter and crusher.
+
+**Stereo.** Off by default, so the chip sounds like the console. Turned on in OPTIONS, it puts one pulse on each side, spreads the drums and the sample channels that are at the center (kick and snare stay there), and leans BB synth 1 left and 2 right.
 
 **Drum Synth (SYN, page 5).** Kick, snare and hats made from oscillators and noise, with the presets and controls of Bottle Beats mini. Change a sound, listen to it, pick a drum row and SEND it there; REMOVE gives the row back to the sound bank.
 
@@ -114,7 +116,7 @@ MIT. See [LICENSE](LICENSE).
 
 [Bottle Beats NES](https://github.com/deenbee/BottleBeats_Nes) para Windows y Linux. **8-Bit Chiptune Studio**, hecho con [Blood](https://github.com/anomalyco/blood). El mismo sonido y la misma pantalla, sin emulador.
 
-**Blood Edit 0.9** es una versión de prueba. Tiene todo lo de la versión de NES y suma, de [Bottle Beats mini](https://github.com/deenbee/BottleBeats) y de las otras consolas:
+**Blood Edit 0.9.1** es una versión de prueba. Tiene todo lo de la versión de NES y suma, de [Bottle Beats mini](https://github.com/deenbee/BottleBeats) y de las otras consolas:
 
 - **BEATS 1 / BEATS 2 / SAMPLER**: los dos secuenciadores de samples y las cuatro pistas de tracker, con los samples originales. Cinco bancos de batería en BEATS 1: 808, 909, C64, SNES y Master System
 - **BB SYNTH / LFO**: los dos synths, 8 LFO y 4 envolventes dibujables. M pone un LFO o una envolvente en un control
@@ -123,7 +125,7 @@ MIT. See [LICENSE](LICENSE).
 - Por canal en BEATS 1 y 2 (página CHANNEL SOUND): solo, reverb, lo-fi y sonido propio, un `.wav` o un golpe del Drum Synth. BEATS 2 tiene además notas al azar
 - Pantalla en inglés o español (OPTIONS)
 - **DEMOS**: las canciones de NES, cuatro de Bottle Beats mini y un remix de cada canción de NES
-- **OPTIONS**: seis skins, volumen, tamaño del buffer, y guardar y abrir proyectos
+- **OPTIONS**: seis skins, volumen, tamaño del buffer, estéreo, y guardar y abrir proyectos
 - **KEYS**: todos los atajos; un clic en la línea lo usa
 - Bottle Racer con cinco pistas de salida, bifurcaciones, noche, ciudad y nieve
 
@@ -153,6 +155,8 @@ Las flechas son la cruceta, **Z** es el botón A y **X** el botón B. Mantén X 
 Con el mouse se puede hacer clic en pestañas, pasos, notas, faders, listas y menús, el patrón y el tempo de arriba, y la línea de ayuda de abajo. Para cambiar un número, mantén el botón sobre él y arrastra hacia arriba o abajo. **ABOUT**, abajo en la columna de pestañas, tiene los créditos y enlaces.
 
 **LIV.** Un patrón lanzado entra cuando termina el que suena. Mantén X para repetir los últimos 1, 2, 4 u 8 pasos (las flechas eligen cuántos). La fila de abajo tiene cuatro efectos, cada uno de 0 a 4: eco, reverb, filtro pasa bajos y crusher.
+
+**Estéreo.** Viene apagado, para que el chip suene como la consola. Encendido en OPTIONS, pone un pulso a cada lado, reparte los tambores y los canales de samples que están al centro (bombo y caja se quedan ahí) y lleva el BB synth 1 a la izquierda y el 2 a la derecha.
 
 **Drum Synth (SYN, página 5).** Kick, snare y hats hechos con osciladores y ruido, con los presets y controles de Bottle Beats mini. Cambia un sonido, escúchalo, elige una fila de batería y envíalo con SEND; REMOVE devuelve la fila al banco.
 

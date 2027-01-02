@@ -1,4 +1,4 @@
-Blood Edit 0.9, a test version: Bottle Beats written in Blood, for Windows and Linux.
+Blood Edit 0.9.1, a test version: Bottle Beats written in Blood, for Windows and Linux.
 
 - Everything in the NES version, with the same sound chip values and screens
 - From Bottle Beats mini: both sample sequencers, the tracker tracks, both synths, Drum Synth, LFOs and envelopes
@@ -6,6 +6,7 @@ Blood Edit 0.9, a test version: Bottle Beats written in Blood, for Windows and L
 - Demos and remixes, six skins, `.btblood` projects, opens `.btb` songs
 - Bottle Shooter and Bottle Racer
 - Drag a number with the mouse to change it
+- New in 0.9.1: STEREO in OPTIONS (off by default)
 
 Windows on ARM64 has no native build; the 64-bit one runs there under Windows emulation (not tested). Unzip the whole folder: the program needs `assets`.
 

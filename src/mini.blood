@@ -109,6 +109,8 @@ pub struct Mini {
     /// Puntos de los envelopes: 4 x 17 columnas, altura 0 a 15.
     pub env: Vec<u8> = []
     pub bank: u64 = 0
+    /// ESTEREO de OPTIONS.
+    pub wide: bool = false
     /// Samples cargados, estereo intercalado a 44100.
     pub samples: Vec<Vec<i16>> = []
     voices: Vec<MVoice> = Vec.filled(64, MVoice {})
@@ -526,6 +528,20 @@ pub fn Mini.tick(mut m: Mini, pat: u64, step: u64, bpm: u64) {
     }
 }
 
+/// Con ESTEREO, un canal que quedo al centro se corre a su lado (bombo y caja no).
+priv fn Mini.placed(m: Mini, pan: u64, c: u64) -> u64 {
+    if !m.wide || pan != 100 { return pan }
+    match c % 8 {
+        2 => 145
+        3 => 160
+        4 => 55
+        5 => 45
+        6 => 150
+        7 => 70
+        _ => 100
+    }
+}
+
 priv fn Mini.voice(mut m: Mini, v: MVoice) {
     // libre, o si no hay, la que sigue
     for k in 0..NVOICES {
@@ -554,11 +570,11 @@ priv fn Mini.hit(mut m: Mini, src: u64, tone: u64, vol: u64, pan: u64, chan: u64
 }
 
 pub fn Mini.hit_sq1(mut m: Mini, ch: u64) {
-    m.hit_channel(ch, m.sq1_sample(ch), m.val(P_TONE + ch), m.val(P_VOL + ch), m.val(P_PAN + ch))
+    m.hit_channel(ch, m.sq1_sample(ch), m.val(P_TONE + ch), m.val(P_VOL + ch), m.placed(m.val(P_PAN + ch), ch))
 }
 
 pub fn Mini.hit_sq2(mut m: Mini, ch: u64, note: u64) {
-    m.hit_channel(24 + ch, sq2_sample(ch), note, m.val(P_VOL2 + ch), m.val(P_PAN2 + ch))
+    m.hit_channel(24 + ch, sq2_sample(ch), note, m.val(P_VOL2 + ch), m.placed(m.val(P_PAN2 + ch), 4 + ch))
 }
 
 /// Un golpe del canal `c` (0 a 23 SQ1, 24 a 27 SQ2): solo, sample propio, reverb y lo-fi.
@@ -624,6 +640,7 @@ pub fn Mini.hit_trk(mut m: Mini, ch: u64, a: u64) {
     }
     let vol = m.data[a + 2].to_u64() * m.val(P_TVOL + ch) / 100
     let pan = std.num.clamp(m.data[a + 3].to_u64().to_i64() + m.val(P_TPAN + ch).to_i64() - 100, 0, 200).to_u64()
+    let pan = m.placed(pan, 2 + ch)
     m.hit(trk_sample(m.data[a].to_u64() - 1), m.data[a + 1].to_u64(), vol, pan, ch, 2)
 }
 
@@ -654,7 +671,11 @@ pub fn Mini.play_synth(mut m: Mini, i: u64, a: u64, bpm: u64) {
     }
     m.sbuf[at] = move buf
     let step = SYN_RATE / RATE.to_f64()
-    m.voice(MVoice { src: 1000 + at, step, gl: GAIN / 0.7, gr: GAIN / 0.7, on: true, bus: 3 + i })
+    // con ESTEREO, el synth 1 un poco a la izquierda y el 2 a la derecha
+    let lean: f32 = if !m.wide { 0.0 } else if i == 0 { 0.35 } else { -0.35 }
+    let gl = GAIN / 0.7 * std.num.min(1.0f32 + lean, 1.0f32)
+    let gr = GAIN / 0.7 * std.num.min(1.0f32 - lean, 1.0f32)
+    m.voice(MVoice { src: 1000 + at, step, gl, gr, on: true, bus: 3 + i })
     if m.val(base + 10) == 0 { return }
     let mix = m.val(base + 14).to_f64() / 100.0
     let interval = 15.0 / bpm.to_f64() * (m.val(base + 11) + 1).to_f64()

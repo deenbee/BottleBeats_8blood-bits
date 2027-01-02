@@ -38,6 +38,23 @@ pub struct Apu {
     frac: u64 = 0
     low: f32 = 0.0
     hp: f32 = 0.0
+    /// Apertura del estereo, 0 apagado. `side` se suma a la izquierda y se resta a la derecha.
+    pub width: f32 = 0.0
+    pub side: f32 = 0.0
+    side_low: f32 = 0.0
+}
+
+/// Hacia donde va cada fila de bateria: 1 izquierda, -1 derecha. Bombo, caja y samples al centro.
+priv fn row_side(i: u64) -> f32 {
+    let s: f32 = match i % 8 {
+        2 => -0.6
+        3 => -0.8
+        4 => 0.6
+        5 => 0.8
+        6 => -0.7
+        _ => 0.0
+    }
+    s
 }
 
 /// `rom`: banco $C000-$FFFF, de donde el DMC lee los samples.
@@ -202,6 +219,7 @@ pub fn Apu.sample(mut a: Apu, kit: Vec<Vec<f32>>) -> f32 {
     let noise_per = noise_period(a.reg[14] & 15)
     let tap: u64 = if a.reg[14] & 128 != 0 { 6 } else { 1 }
     let sum: f32 = 0.0
+    let wide: f32 = 0.0
     for _i in 0..n {
         a.p1.step()
         a.p2.step()
@@ -226,18 +244,25 @@ pub fn Apu.sample(mut a: Apu, kit: Vec<Vec<f32>>) -> f32 {
         let p: f32 = if pulses == 0 { 0.0 } else { 95.88 / (8128.0 / pulses.to_f32() + 100.0) }
         let t = tri.to_f32() / 8227.0 + noise.to_f32() / 12241.0 + a.dmc_level.to_f32() / 22638.0
         sum += p + (if t > 0.0 { 159.79 / (1.0 / t + 100.0) } else { 0.0 })
+        // un pulse a cada lado y el noise un poco a la derecha
+        if a.width != 0.0 {
+            wide += (a.p1.level().to_f32() - a.p2.level().to_f32()) * 0.0045 - noise.to_f32() * 0.003
+        }
     }
     let x = sum / n.to_f32()
     // pasa bajos de 14 kHz y pasa altos de 37 Hz, como la salida de la consola
     a.low += (x - a.low) * 0.84
     a.hp += (a.low - a.hp) * 0.00483
     let drums: f32 = 0.0
+    let spread: f32 = 0.0
     for i in 0..16 {
         let id = a.sample_ids[i]
         if id != 255 {
             let at = a.sample_pos[i] / 2
             if at < a.samples[id].len() {
-                drums += (a.samples[id][at].to_f32() - 128.0) / 128.0 * a.sample_gain[i]
+                let x = (a.samples[id][at].to_f32() - 128.0) / 128.0 * a.sample_gain[i]
+                drums += x
+                spread += x * row_side(i)
                 a.sample_pos[i] += 1
             } else {
                 a.sample_ids[i] = 255
@@ -251,10 +276,14 @@ pub fn Apu.sample(mut a: Apu, kit: Vec<Vec<f32>>) -> f32 {
         let at = a.v_pos[i]
         if at < kit[slot].len() {
             drums += kit[slot][at] * g
+            spread += kit[slot][at] * g * row_side(slot)
             a.v_pos[i] = at + 1
         } else {
             a.v_gain[i] = 0.0
         }
     }
+    let side = wide / n.to_f32()
+    a.side_low += (side - a.side_low) * 0.00483
+    a.side = (side - a.side_low + spread) * a.width
     a.low - a.hp + drums
 }

@@ -65,7 +65,8 @@ $off = [W]::Peak(600)
 # OPTIONS (F10): skin GAME BOY, volumen, buffer y guardar un proyecto
 [W]::Key($h, 0x79); [W]::Key($h, 0x28); [W]::Key($h, 0x28); [W]::Key($h, 0x5A)
 1..5 | ForEach-Object { [W]::Key($h, 0x28) }; [W]::Key($h, 0x27)                # BUFFER: 20 ms
-[W]::Key($h, 0x28); [W]::Key($h, 0x28); [W]::Key($h, 0x5A); Start-Sleep -Milliseconds 1200   # salta IDIOMA: SAVE AS NEW FILE
+[W]::Key($h, 0x28); [W]::Key($h, 0x28); [W]::Key($h, 0x5A)                      # salta IDIOMA: ESTEREO encendido
+[W]::Key($h, 0x28); [W]::Key($h, 0x5A); Start-Sleep -Milliseconds 1200           # SAVE AS NEW FILE
 [void][W]::Shot($h, "$out\8_opciones.png")
 "proyecto guardado: {0}" -f (Test-Path "$env:APPDATA\BottleBeats\projects\song1.btblood")
 [W]::Key($h, 0x20); "nivel con buffer de 20 ms: {0:n3}" -f [W]::Peak(2000); [W]::Key($h, 0x20)

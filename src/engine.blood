@@ -110,6 +110,8 @@ pub struct Engine {
     pub volume: u64 = 100
     /// Idioma de la pantalla: 0 ingles, 1 espanol.
     pub lang: u64 = 0
+    /// ESTEREO de OPTIONS: 1 reparte las voces y los tambores a los lados.
+    pub stereo: u64 = 0
     pub buffer: u64 = 1
     /// Mixer del mini: nivel de SQ1, SQ2, tracker, synth 1, synth 2 y chip NES, cuales estan mudos,
     /// y el pico de la salida (0 a 20) para el vumetro del master.

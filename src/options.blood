@@ -17,8 +17,9 @@ pub const NFILES: u64 = 6
 const ROW_VOL: u64 = 6
 const ROW_BUF: u64 = 7
 const ROW_LANG: u64 = 8
-const ROW_SAVE: u64 = 9
-const ROW_FILE: u64 = 10
+const ROW_STEREO: u64 = 9
+const ROW_SAVE: u64 = 10
+const ROW_FILE: u64 = 11
 
 /// Renglon de pantalla de cada opcion.
 priv fn row_y(i: u64) -> u64 {
@@ -26,8 +27,9 @@ priv fn row_y(i: u64) -> u64 {
     if i == ROW_VOL { return 13 }
     if i == ROW_BUF { return 14 }
     if i == ROW_LANG { return 15 }
-    if i == ROW_SAVE { return 17 }
-    19 + i - ROW_FILE
+    if i == ROW_STEREO { return 16 }
+    if i == ROW_SAVE { return 18 }
+    20 + i - ROW_FILE
 }
 
 priv fn rows(u: Ui) -> u64 { ROW_FILE + std.num.min(u.files.len(), NFILES) }
@@ -56,13 +58,15 @@ pub fn Screen.draw_options(mut s: Screen, e: Engine, u: Ui) {
     s.text(16, row_y(ROW_BUF), "${block_frames(e.buffer) / 48} MS", WHITE)
     s.text(5, row_y(ROW_LANG), "LANGUAGE", WHITE)
     s.text(16, row_y(ROW_LANG), "ENGLISH", WHITE)
-    s.text(3, 16, "PROJECT", RED)
+    s.text(5, row_y(ROW_STEREO), "STEREO", WHITE)
+    s.text(16, row_y(ROW_STEREO), if e.stereo != 0 { "ON" } else { "OFF" }, WHITE)
+    s.text(3, 17, "PROJECT", RED)
     s.text(5, row_y(ROW_SAVE), "SAVE AS NEW FILE", WHITE)
-    s.text(3, 18, "OPEN .BTBLOOD .BTB .JSON", GRAY)
+    s.text(3, 19, "OPEN .BTBLOOD .BTB .JSON", GRAY)
     for i in 0..std.num.min(u.files.len(), NFILES) {
         s.text(5, row_y(ROW_FILE + i), shown(u.files[i].clone()), WHITE)
     }
-    if u.files.len() == 0 { s.text(5, 19, "NO FILES YET", GRAY) }
+    if u.files.len() == 0 { s.text(5, 20, "NO FILES YET", GRAY) }
     s.text(3, 26, u.notice.clone(), GRAY)
     s.sprite(24, row_y(std.num.min(u.opt_y, rows(u) - 1)) * 8, 5, 1)
 }
@@ -77,6 +81,8 @@ priv fn Ui.option_use(mut u: Ui, mut e: Engine, dir: i64) {
         e.buffer = (e.buffer + if dir < 0 { 3 } else { 1 }) % 4
     } else if i == ROW_LANG {
         e.lang = 1 - e.lang
+    } else if i == ROW_STEREO {
+        e.stereo = 1 - e.stereo
     } else if i == ROW_SAVE {
         u.want = 1
     } else if i - ROW_FILE < u.files.len() {
@@ -88,7 +94,7 @@ pub fn Ui.options_press(mut u: Ui, mut e: Engine, new: u64) {
     let n = rows(u)
     if new & B_U != 0 { u.opt_y = (u.opt_y + n - 1) % n }
     if new & B_D != 0 { u.opt_y = (u.opt_y + 1) % n }
-    let value = u.opt_y == ROW_VOL || u.opt_y == ROW_BUF || u.opt_y == ROW_LANG
+    let value = u.opt_y == ROW_VOL || u.opt_y == ROW_BUF || u.opt_y == ROW_LANG || u.opt_y == ROW_STEREO
     if new & B_L != 0 && value { u.option_use(mut e, -1) }
     if new & (B_A | B_R) != 0 && (value || new & B_A != 0 || u.opt_y < SKINS) { u.option_use(mut e, 1) }
 }
