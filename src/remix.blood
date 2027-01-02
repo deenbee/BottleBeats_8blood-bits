@@ -1,0 +1,73 @@
+/// Remixes: una demo de la consola con la bateria en samples y el bajo y la melodia doblados
+/// por los synths de Bottle Beats mini.
+namespace beats
+
+/// Fila de bateria de la consola -> canal de samples (bank del mini).
+priv fn lane_sample(lane: u64) -> u64 { [0u64, 4, 11, 9, 14, 20, 13, 8, 18, 19, 15, 16, 17, 12, 21, 22][lane % 16] }
+
+/// Los controles del mini como recien abierto.
+pub fn Mini.reset(mut m: Mini) {
+    m.reset_extra()
+    for p in 0..32 { m.clear_pattern(p) }
+    for i in 0..NPARAM {
+        m.par[i] = pdef(i).def
+        m.mods[i] = 0
+    }
+}
+
+priv fn Mini.note_step(mut m: Mini, p: u64, synth: u64, s: u64, note: u64, cut: u8, res: u8) {
+    let a = p * PSIZE + M_SYN + (synth * 16 + s) * 6
+    m.data[a] = 1
+    m.data[a + 1] = note.to_u8()
+    m.data[a + 2] = cut
+    m.data[a + 3] = res
+}
+
+/// Pasa la cancion cargada a la version remix. `style` elige el bank de samples.
+pub fn Engine.remix(mut e: Engine, style: u64) {
+    e.mini.reset()
+    e.mini.bank = style % NBANKS
+    // bajo: square con un LFO en el corte; melodia: saw con delay
+    e.mini.par[P_SYN] = 1
+    e.mini.par[P_SYN + 5] = 35
+    e.mini.par[P_SYN + SYN_N + 5] = 22
+    e.mini.par[P_SYN + SYN_N + 10] = 1
+    e.mini.par[P_SYN + SYN_N + 12] = 4
+    for p in 0..32 {
+        let drums = e.pattern(p)
+        let more = e.pattern2(p)
+        let base = p * PSIZE
+        let any = false
+        for s in 0..16 {
+            let hits = e.at(drums + s) | (e.at(more + s) << 8)
+            for lane in 0..16 {
+                if hits & (1 << lane) != 0 {
+                    e.mini.data[base + M_SQ1 + lane_sample(lane) * 16 + s] = 1
+                    any = true
+                }
+            }
+        }
+        if any {
+            // los golpes pasan a los samples
+            for i in 0..16 {
+                e.m[drums + i] = 0
+                e.m[more + i] = 0
+            }
+            // hi-hat abierto a contratiempo y palmas en el 2 y el 4
+            for s in [2u64, 6, 10, 14] { e.mini.data[base + M_SQ1 + 9 * 16 + s] = 1 }
+            for s in [4u64, 12] { e.mini.data[base + M_SQ1 + 14 * 16 + s] = 1 }
+        }
+        let bass = e.notes(p, 0)
+        let lead = e.notes(p, 1)
+        for s in 0..16 {
+            let b = e.at(bass + s)
+            if b >= 2 { e.mini.note_step(p, 0, s, std.num.min(b - 2, 59), 70, 150) }
+            let l = e.at(lead + s)
+            if l >= 2 {
+                let n = l - 2
+                e.mini.note_step(p, 1, s, if n < 48 { n + 12 } else { std.num.min(n, 59) }, 190, 60)
+            }
+            if b >= 2 { e.mini.data[base + M_SYN + s * 6 + 4] = 1 }
+        }
+    }
+}

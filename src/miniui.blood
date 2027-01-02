@@ -1,0 +1,654 @@
+/// Las pantallas de Bottle Beats mini. Cada una es una lista de celdas: las flechas mueven entre ellas,
+/// Z prende o suma, X+flechas cambia el valor y M le pone un LFO o un envelope.
+namespace beats
+
+pub const BEATS1: u64 = 10
+pub const BEATS2: u64 = 11
+pub const SAMPLER: u64 = 12
+pub const BBSYNTH: u64 = 13
+pub const LFOTAB: u64 = 14
+pub const KEYS: u64 = 15
+/// ABOUT va al final de la columna, separada de las demas.
+pub const ABOUT: u64 = 16
+pub const NTABS: u64 = 17
+
+pub fn is_mini(tab: u64) -> bool { tab >= BEATS1 && tab <= LFOTAB }
+
+/// Clases de celda. `a`: direccion dentro del patron, o numero de control.
+const C_STEP: u64 = 0     // byte 0/1
+const C_BYTE: u64 = 1     // byte de `a`, de `lo` a `hi`
+const C_PAR: u64 = 2      // control
+const C_SRC: u64 = 3      // byte de `a`: que fuente lo mueve
+const C_POINT: u64 = 4    // columna `a` de los envelopes
+const C_BANK: u64 = 5
+const C_SEL: u64 = 6      // canal elegido (`a`: 0 = BEATS 1, 1 = BEATS 2)
+const C_CHP: u64 = 7      // control `a` % 100 del canal elegido en `a` / 100
+const C_OWN: u64 = 8      // sample del canal elegido en `a`
+const C_RND: u64 = 9      // nota al azar `a` del patron
+
+/// Como se escribe el valor.
+const F_NUM: u64 = 0
+const F_NOTE: u64 = 1     // 0 a 59, C1 a B5
+const F_TONE: u64 = 2     // 0 a 35, C-1 a B+1
+const F_PAN: u64 = 3      // 100 = centro
+const F_SMP: u64 = 4
+const F_ON: u64 = 5
+const F_WAVE: u64 = 6
+const F_LFOW: u64 = 7
+
+@derive(Copy)
+pub struct Cell { x: u64, y: u64, w: u64, kind: u64, a: u64, lo: u64 = 0, hi: u64 = 1, fmt: u64 = 0 }
+
+pub struct MiniUi {
+    /// Subpagina de cada pestana.
+    pub page: Vec<u64> = [0, 0, 0, 0, 0]
+    pub cur: Vec<u64> = [0, 0, 0, 0, 0]
+    /// X se uso para editar.
+    pub used: bool = false
+}
+
+pub fn page_count(tab: u64) -> u64 {
+    match tab {
+        BEATS1 => 4
+        BEATS2 => 4
+        SAMPLER => 4
+        BBSYNTH => 6
+        _ => 5
+    }
+}
+
+fn page_title(tab: u64, page: u64) -> str {
+    match tab {
+        BEATS1 => ["CHANNELS 1-8", "CHANNELS 9-16", "CHANNELS 17-24", "CHANNEL SOUND"][page].clone()
+        BEATS2 => ["STEPS", "NOTES", "RANDOM NOTES", "CHANNEL SOUND"][page].clone()
+        SAMPLER => ["TRACK 1", "TRACK 2", "TRACK 3", "TRACK 4"][page].clone()
+        BBSYNTH => ["SYNTH 1 STEPS", "SYNTH 1 SOUND", "SYNTH 1 EFFECTS", "SYNTH 2 STEPS", "SYNTH 2 SOUND", "SYNTH 2 EFFECTS"][page].clone()
+        _ => ["LFO 1-8", "ENVELOPE 1", "ENVELOPE 2", "ENVELOPE 3", "ENVELOPE 4"][page].clone()
+    }
+}
+
+priv fn par(x: u64, y: u64, w: u64, i: u64, fmt: u64) -> Cell {
+    let def = pdef(i)
+    Cell { x, y, w, kind: C_PAR, a: i, lo: def.lo, hi: def.hi, fmt }
+}
+
+priv fn byte(x: u64, y: u64, w: u64, a: u64, lo: u64, hi: u64, fmt: u64) -> Cell { Cell { x, y, w, kind: C_BYTE, a, lo, hi, fmt } }
+
+priv fn step(x: u64, y: u64, a: u64) -> Cell { Cell { x, y, w: 1, kind: C_STEP, a } }
+
+const CH_ROWS: str = "SOLO,REVERB,INPUT,MIX,DECAY,FILTER HZ,LOFI TAPE,DRIVE,TAPE NOISE,MIX,TONE"
+
+/// Renglon de cada control del canal.
+priv fn ch_row(k: u64) -> u64 { 10 + k + if k >= CH_LOFI { 1 } else { 0 } }
+
+/// La pagina SOUND: que canal, que sample, y sus efectos.
+priv fn channel_cells(mut out: Vec<Cell>, which: u64) {
+    let first: u64 = if which == 0 { 0 } else { 24 }
+    let last: u64 = if which == 0 { 23 } else { 27 }
+    out.push(Cell { x: 12, y: 6, w: 3, kind: C_SEL, a: which, lo: first, hi: last })
+    out.push(Cell { x: 12, y: 8, w: 18, kind: C_OWN, a: which })
+    for k in 0..NCHP {
+        let (lo, hi, _def, _big) = chdef(k)
+        out.push(Cell { x: 16, y: ch_row(k), w: 4, kind: C_CHP, a: which * 100 + k, lo, hi, fmt: if hi == 1 && lo == 0 { F_ON } else { F_NUM } })
+    }
+}
+
+const SYN_NAMES: str = "WAVE,HIGH PASS,ATTACK,DECAY,SUSTAIN,VOLUME,CHORUS,RATE,DEPTH,MIX,DELAY,TIME,REPEATS,PAN,MIX,LOFI TAPE,DRIVE,TAPE NOISE,TONE,MIX"
+
+/// Fila del control `k` del synth en la pagina de sonido (1) o de efectos (2).
+priv fn syn_row(kind: u64, k: u64) -> u64 {
+    if kind == 1 { return 8 + k * 2 }
+    1 + k + if k >= 15 { 2 } else if k >= 10 { 1 } else { 0 }
+}
+
+pub fn cells(tab: u64, page: u64) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    if tab == BEATS1 && page == 3 {
+        channel_cells(mut out, 0)
+    } else if tab == BEATS2 && page == 3 {
+        channel_cells(mut out, 1)
+    } else if tab == BEATS2 && page == 2 {
+        for ch in 0..4 {
+            for s in 0..16 { out.push(Cell { x: 5 + s, y: 7 + ch * 4, w: 1, kind: C_RND, a: ch * 16 + s }) }
+        }
+    } else if tab == BEATS1 {
+        out.push(Cell { x: 1, y: 24, w: 10, kind: C_BANK, a: 0 })
+        for r in 0..8 {
+            let ch = page * 8 + r
+            let y = 7 + r * 2
+            for s in 0..16 { out.push(step(5 + s, y, M_SQ1 + ch * 16 + s)) }
+            out.push(par(22, y, 3, P_TONE + ch, F_TONE))
+            out.push(par(26, y, 2, P_VOL + ch, F_NUM))
+            out.push(par(29, y, 3, P_PAN + ch, F_PAN))
+        }
+        out.push(byte(23, 24, 2, M_LEN, 1, 16, F_NUM))
+    } else if tab == BEATS2 {
+        for ch in 0..4 {
+            let y = 7 + ch * 4
+            if page == 0 {
+                for s in 0..16 { out.push(step(5 + s, y, M_SQ2 + ch * 16 + s)) }
+                out.push(par(23, y, 2, P_VOL2 + ch, F_NUM))
+                out.push(par(27, y, 3, P_PAN2 + ch, F_PAN))
+            } else {
+                for s in 0..16 { out.push(byte(5 + (s % 8) * 3, y + s / 8, 3, M_NOTE + ch * 16 + s, 0, 35, F_TONE)) }
+            }
+        }
+        out.push(byte(5, 24, 2, M_LEN + 1, 1, 16, F_NUM))
+        out.push(byte(19, 24, 3, M_RAND, 0, 1, F_ON))
+    } else if tab == SAMPLER {
+        for s in 0..32 {
+            let x = 1 + (s / 16) * 16
+            let y = 7 + s % 16
+            let a = M_TRK + (page * 32 + s) * 4
+            out.push(byte(x + 3, y, 2, a, 0, 12, F_SMP))
+            out.push(byte(x + 6, y, 3, a + 1, 0, 35, F_TONE))
+            out.push(byte(x + 10, y, 2, a + 2, 0, 99, F_NUM))
+            out.push(byte(x + 13, y, 2, a + 3, 0, 200, F_PAN))
+        }
+        out.push(par(9, 25, 3, P_TVOL + page, F_NUM))
+        out.push(par(21, 25, 3, P_TPAN + page, F_PAN))
+    } else if tab == BBSYNTH {
+        let i = page / 3
+        if page % 3 == 0 {
+            for s in 0..16 {
+                let y = 7 + s
+                let a = M_SYN + (i * 16 + s) * 6
+                out.push(step(5, y, a))
+                out.push(byte(8, y, 3, a + 1, 0, 59, F_NOTE))
+                out.push(byte(13, y, 3, a + 2, 0, 255, F_NUM))
+                out.push(Cell { x: 17, y, w: 2, kind: C_SRC, a: a + 4, hi: NSOURCE - 1 })
+                out.push(byte(21, y, 3, a + 3, 0, 255, F_NUM))
+                out.push(Cell { x: 25, y, w: 2, kind: C_SRC, a: a + 5, hi: NSOURCE - 1 })
+            }
+            out.push(byte(5, 25, 2, M_LEN + 2 + i, 1, 16, F_NUM))
+            out.push(byte(19, 25, 3, M_RAND + 1 + i, 0, 1, F_ON))
+        } else {
+            let base = P_SYN + i * SYN_N
+            let first: u64 = if page % 3 == 1 { 0 } else { 6 }
+            let last: u64 = if page % 3 == 1 { 6 } else { SYN_N }
+            for k in first..last {
+                let fmt = if k == 0 { F_WAVE } else if k == 6 || k == 10 || k == 15 { F_ON } else { F_NUM }
+                let y = syn_row(page % 3, k)
+                if k >= 2 && k <= 4 {
+                    // del patron; M les pone un LFO
+                    let r = pdef(base + k)
+                    let half: u64 = if k == 3 { 2 } else { 1 }
+                    out.push(byte(16, y, 4, M_ADSR + i * 3 + k - 2, r.lo / half, r.hi / half, F_NUM))
+                } else {
+                    out.push(par(16, y, 4, base + k, fmt))
+                }
+            }
+        }
+    } else if page == 0 {
+        for v in 0..8 {
+            let y = 8 + v * 2
+            let base = P_LFO + v * 4
+            out.push(par(5, y, 4, base, F_LFOW))
+            out.push(par(11, y, 4, base + 1, F_NUM))
+            out.push(par(17, y, 3, base + 2, F_NUM))
+            out.push(par(22, y, 3, base + 3, F_NUM))
+        }
+    } else {
+        let e = page - 1
+        for c in 0..ENV_COLS { out.push(Cell { x: 7 + c, y: 22, w: 1, kind: C_POINT, a: e * ENV_COLS + c, hi: 15 }) }
+        let base = P_ENV + e * 4
+        out.push(par(5, 25, 3, base, F_ON))
+        out.push(par(13, 25, 3, base + 1, F_ON))
+        out.push(par(23, 25, 3, base + 2, F_ON))
+        out.push(par(5, 26, 2, base + 3, F_NUM))
+    }
+    out
+}
+
+// --- valores --------------------------------------------------
+
+priv fn Engine.cell_get(e: Engine, c: Cell) -> u64 {
+    match c.kind {
+        C_PAR => e.mini.par[c.a]
+        C_POINT => e.mini.env[c.a].to_u64()
+        C_BANK => e.mini.bank
+        C_SEL => e.mini.sel[c.a]
+        C_CHP => e.mini.chp[e.mini.sel[c.a / 100] * NCHP + c.a % 100]
+        C_OWN => e.own_choice(e.mini.sel[c.a])
+        C_RND => e.mini.rnd[e.cur_pat * 64 + c.a].to_u64()
+        _ => e.mini.data[e.cur_pat * PSIZE + c.a].to_u64()
+    }
+}
+
+priv fn Engine.cell_set(mut e: Engine, c: Cell, v: u64) {
+    match c.kind {
+        C_PAR => e.mini.par[c.a] = v
+        C_POINT => e.mini.env[c.a] = v.to_u8()
+        C_BANK => e.mini.bank = v
+        C_SEL => e.mini.sel[c.a] = v
+        C_CHP => e.mini.chp[e.mini.sel[c.a / 100] * NCHP + c.a % 100] = v
+        C_OWN => e.set_own_choice(e.mini.sel[c.a], v)
+        C_RND => e.mini.rnd[e.cur_pat * 64 + c.a] = v.to_u8()
+        _ => e.mini.data[e.cur_pat * PSIZE + c.a] = v.to_u8()
+    }
+}
+
+/// Que sample tiene el canal: 0 el del banco, 1 a 3 el Drum Synth, 4 en adelante un .wav.
+priv fn Engine.own_choice(e: Engine, ch: u64) -> u64 {
+    if e.mini.dsyn[ch * 8] != 0 { return e.mini.dsyn[ch * 8] }
+    if e.mini.own_name[ch] != "" {
+        for i in 0..e.mini.wavs.len() { if e.mini.wavs[i] == e.mini.own_name[ch] { return 4 + i } }
+    }
+    0
+}
+
+priv fn Engine.set_own_choice(mut e: Engine, ch: u64, v: u64) {
+    if v == 0 {
+        e.mini.clear_own(ch)
+    } else if v <= 3 {
+        e.mini.choose_synth(ch, v - 1, e.synth.edited(v - 1))
+    } else if v - 4 < e.mini.wavs.len() {
+        e.mini.choose_file(ch, e.mini.wavs[v - 4].clone())
+    }
+}
+
+/// Suma `d` al valor de la celda, sin salirse.
+priv fn Engine.cell_add(mut e: Engine, c: Cell, d: i64) {
+    let now = e.cell_get(c)
+    if c.kind == C_OWN {
+        let n = 4 + e.mini.wavs.len()
+        let step: i64 = if d > 0 { 1 } else { -1 }
+        e.cell_set(c, (now.to_i64() + step + n.to_i64()).to_u64() % n)
+        return
+    }
+    if c.kind == C_CHP {
+        let (lo, hi, _def, big) = chdef(c.a % 100)
+        let by: i64 = if d > 1 { big.to_i64() } else if d < -1 { -(big.to_i64()) } else { d }
+        e.cell_set(c, std.num.clamp(now.to_i64() + by, lo.to_i64(), hi.to_i64()).to_u64())
+        return
+    }
+    if c.kind == C_BANK {
+        e.mini.bank = (now.to_i64() + d + NBANKS.to_i64()).to_u64() % NBANKS
+        return
+    }
+    if c.kind == C_POINT {
+        // desde vacio entra por el medio; por debajo del piso se borra
+        let v = if now == NO_POINT { 8i64 } else { now.to_i64() + d }
+        e.cell_set(c, if v < 0 { NO_POINT } else { std.num.min(v.to_u64(), 15) })
+        return
+    }
+    e.cell_set(c, std.num.clamp(now.to_i64() + d, c.lo.to_i64(), c.hi.to_i64()).to_u64())
+}
+
+/// Lo que hace sonar al paso que se acaba de poner.
+priv fn Engine.audition_cell(mut e: Engine, tab: u64, page: u64, c: Cell) {
+    if e.play != 0 { return }
+    let base = e.cur_pat * PSIZE
+    if c.kind == C_SEL || c.kind == C_CHP || c.kind == C_OWN {
+        let which = if c.kind == C_CHP { c.a / 100 } else { c.a }
+        let ch = e.mini.sel[which]
+        // lo que falta armar se arma ahora; un .wav suena la proxima vez
+        e.mini.make_synths(e.synth.noise_copy())
+        if ch < 24 { e.mini.hit_sq1(ch) } else { e.mini.hit_sq2(ch - 24, 12) }
+        return
+    }
+    if c.kind == C_RND { return }
+    if tab == BEATS1 && c.kind != C_BANK && c.w != 2 {
+        let ch = page * 8 + (c.y - 7) / 2
+        e.mini.hit_sq1(ch)
+    } else if tab == BEATS2 {
+        let ch = (c.y - 7) / 4
+        if ch >= 4 { return }
+        let s = if c.kind == C_STEP { c.a - M_SQ2 - ch * 16 } else if page == 1 { c.a - M_NOTE - ch * 16 } else { 0 }
+        e.mini.hit_sq2(ch, e.mini.data[base + M_NOTE + ch * 16 + s].to_u64())
+    } else if tab == SAMPLER && c.kind == C_BYTE {
+        let a = base + M_TRK + ((c.a - M_TRK) / 4) * 4
+        if e.mini.data[a] != 0 { e.mini.hit_trk(page, a) }
+    } else if tab == BBSYNTH && page % 3 == 0 && c.y >= 7 && c.y < 23 {
+        let a = base + M_SYN + ((page / 3) * 16 + c.y - 7) * 6
+        if e.mini.data[a] != 0 { e.mini.play_synth(page / 3, a, e.bpm()) }
+    }
+}
+
+// --- teclas y mouse -------------------------------------------
+
+/// La celda mas cercana en la direccion `dir`; si no hay, se queda.
+priv fn nearest(list: Vec<Cell>, at: u64, dx: i64, dy: i64) -> u64 {
+    let from = list[at]
+    let best = at
+    let score: i64 = 1000000
+    for i in 0..list.len() {
+        let c = list[i]
+        let x = c.x.to_i64() - from.x.to_i64()
+        let y = c.y.to_i64() - from.y.to_i64()
+        let along = x * dx + y * dy
+        if along <= 0 { continue }
+        let side = x * dy - y * dx
+        let off = if side < 0 { -side } else { side }
+        // de costado se prefiere la misma fila; hacia arriba o abajo, la misma columna
+        let s = if dy == 0 { off * 100 + along } else { along * 4 + off }
+        if dy == 0 && off != 0 { continue }
+        if s < score {
+            score = s
+            best = i
+        }
+    }
+    best
+}
+
+pub fn Ui.mini_press(mut u: Ui, mut e: Engine, new: u64) {
+    let k = u.tab - BEATS1
+    let list = cells(u.tab, u.mini.page[k])
+    let at = std.num.min(u.mini.cur[k], list.len() - 1)
+    let c = list[at]
+    if u.pad & B_B != 0 && new & (B_L | B_R | B_U | B_D) != 0 {
+        let big: i64 = if c.fmt == F_NOTE || c.fmt == F_TONE { 12 } else { 10 }
+        let d: i64 = if new & B_U != 0 { 1 } else if new & B_D != 0 { -1 } else if new & B_R != 0 { big } else { -big }
+        e.cell_add(c, d)
+        e.audition_cell(u.tab, u.mini.page[k], c)
+        return
+    }
+    if new & B_A != 0 {
+        if c.kind == C_OWN {
+            e.cell_add(c, 1)
+        } else if c.kind == C_STEP || c.kind == C_RND {
+            e.cell_set(c, if e.cell_get(c) == 0 { 1 } else { 0 })
+        } else if c.kind == C_POINT {
+            e.cell_set(c, if e.cell_get(c) == NO_POINT { 8 } else { NO_POINT })
+        } else if c.fmt == F_ON || c.fmt == F_WAVE || c.fmt == F_LFOW || c.kind == C_BANK || c.kind == C_SRC || c.kind == C_SEL {
+            let v = e.cell_get(c)
+            e.cell_set(c, if c.kind == C_BANK { (v + 1) % 3 } else if v >= c.hi { c.lo } else { v + 1 })
+        }
+        e.audition_cell(u.tab, u.mini.page[k], c)
+        return
+    }
+    let next = if new & B_L != 0 {
+        nearest(list, at, -1, 0)
+    } else if new & B_R != 0 {
+        nearest(list, at, 1, 0)
+    } else if new & B_U != 0 {
+        nearest(list, at, 0, -1)
+    } else if new & B_D != 0 {
+        nearest(list, at, 0, 1)
+    } else {
+        at
+    }
+    u.mini.cur[k] = next
+}
+
+pub fn Ui.mini_page(mut u: Ui) {
+    let k = u.tab - BEATS1
+    u.mini.page[k] = (u.mini.page[k] + 1) % page_count(u.tab)
+    u.mini.cur[k] = 0
+}
+
+/// El control que M modula en esta celda; NPARAM si ninguno. Los de los propios LFO no se modulan.
+priv fn mod_of(c: Cell) -> u64 {
+    if c.kind == C_PAR && (c.a < P_LFO || c.a >= P_TVOL) { return c.a }
+    if c.kind == C_BYTE && c.a >= M_ADSR && c.a < M_ADSR + 6 {
+        let i = c.a - M_ADSR
+        return P_SYN + (i / 3) * SYN_N + 2 + i % 3
+    }
+    NPARAM
+}
+
+/// M: le pone al control elegido el LFO o envelope que sigue.
+pub fn Ui.mini_mod(mut u: Ui, mut e: Engine) {
+    let k = u.tab - BEATS1
+    let list = cells(u.tab, u.mini.page[k])
+    let c = list[std.num.min(u.mini.cur[k], list.len() - 1)]
+    // los controles de los propios LFO no se modulan
+    let p = mod_of(c)
+    if p < NPARAM { e.mini.mods[p] = (e.mini.mods[p] + 1) % NSOURCE.to_u8() }
+}
+
+/// En ese mosaico hay un numero que se puede arrastrar.
+pub fn Ui.mini_number(u: Ui, e: Engine, x: u64, y: u64) -> bool {
+    let list = cells(u.tab, u.mini.page[u.tab - BEATS1])
+    for c in list {
+        if y != c.y || x < c.x || x >= c.x + c.w { continue }
+        if c.kind == C_SEL { return true }
+        let number = c.kind == C_BYTE || c.kind == C_PAR || c.kind == C_CHP
+        return number && c.fmt != F_ON && c.fmt != F_WAVE && c.fmt != F_LFOW
+    }
+    false
+}
+
+/// Clic en el mosaico `x`, `y`: elige la celda y, si es de prender, la prende.
+pub fn Ui.mini_click(mut u: Ui, mut e: Engine, x: u64, y: u64) {
+    let k = u.tab - BEATS1
+    // el titulo de la pagina pasa a la siguiente
+    if y == 3 {
+        u.mini_page()
+        return
+    }
+    let list = cells(u.tab, u.mini.page[k])
+    for i in 0..list.len() {
+        let c = list[i]
+        if y == c.y && x >= c.x && x < c.x + c.w {
+            u.mini.cur[k] = i
+            if c.kind == C_SEL { u.later = 4 }
+            if c.kind == C_STEP || c.kind == C_RND || c.kind == C_OWN || c.kind == C_BANK || c.kind == C_SRC || c.fmt == F_ON || c.fmt == F_WAVE || c.fmt == F_LFOW {
+                let pad = u.pad
+                u.pad = 0
+                u.mini_press(mut e, B_A)
+                u.pad = pad
+            }
+            return
+        }
+    }
+    // en el grafico del envelope el clic pone el punto donde se hizo
+    if u.tab == LFOTAB && u.mini.page[k] > 0 && x >= 7 && x < 7 + ENV_COLS && y >= 6 && y < 22 {
+        let a = (u.mini.page[k] - 1) * ENV_COLS + (x - 7)
+        let h = 21 - y
+        e.mini.env[a] = if e.mini.env[a].to_u64() == h { NO_POINT.to_u8() } else { h.to_u8() }
+    }
+}
+
+// --- dibujo ---------------------------------------------------
+
+const C_TEXT: u8 = 0x30
+const C_DIM: u8 = 0x00
+const C_HEAD: u8 = 0x16
+const C_CUR: u8 = 0x28
+const C_MOD: u8 = 0x2C
+const C_PLAY: u8 = 0x2A
+
+/// Texto en el punto `x`, `y` de la pantalla (en puntos), de cualquier color.
+pub fn Screen.put(mut s: Screen, x: u64, y: u64, t: str, color: u8) {
+    let shown = if s.es { spanish(t) } else { t.clone() }
+    for k in 0..shown.len() {
+        let tile = shown.byte(k).to_u64() - 32
+        if tile == 0 || x + k * 8 + 8 > W { continue }
+        for j in 0..8 {
+            for b in 0..8 {
+                if s.bit(CHR_UI, tile, b, j) != 0 { s.px[(y + j) * W + x + k * 8 + b] = color }
+            }
+        }
+    }
+}
+
+priv fn source_name(s: u64) -> str {
+    if s == 0 { "--" } else if s <= 8 { "L$s" } else { "E${s - 8}" }
+}
+
+priv fn note_text(n: u64) -> str {
+    let names = ["C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-"]
+    "${names[n % 12]}${n / 12 + 1}"
+}
+
+/// Nombre corto para la grilla de notas: "C3", "F#2".
+priv fn note_short(n: u64) -> str {
+    let names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    "${names[n % 12]}${n / 12 + 1}"
+}
+
+priv fn value_of(c: Cell, v: u64) -> str {
+    match c.fmt {
+        F_NOTE => note_text(v)
+        F_TONE => note_text(v + 12)
+        F_PAN => if v == 100 { "C" } else if v < 100 { "L${std.num.min(100 - v, 99)}" } else { "R${std.num.min(v - 100, 99)}" }
+        F_SMP => if v == 0 { "--" } else { dec(v, 2) }
+        F_ON => if v == 0 { "OFF" } else { "ON" }
+        F_WAVE => ["SAW", "SQR", "DIG"][v % 3].clone()
+        F_LFOW => ["SINE", "SQR", "TRI", "RAND"][v % 4].clone()
+        _ => "$v"
+    }
+}
+
+/// El nombre del sample de un canal, en las letras de la consola.
+priv fn own_text(e: Engine, ch: u64) -> str {
+    let v = e.mini.dsyn[ch * 8]
+    if v != 0 { return "DRUM ${voice_name(v - 1)}" }
+    let name = e.mini.own_name[ch].clone()
+    if name == "" { return "FROM BANK" }
+    let up = std.bytes.Bytes.new()
+    for i in 0..std.num.min(name.len(), 18) {
+        let c = name.byte(i)
+        let b: u8 = if c >= 0x61 && c <= 0x7A { c - 32 } else { c }
+        up.push_byte(if b >= 32 && b <= 90 { b } else { 0x2D })
+    }
+    std.bytes.Bytes.into_str_lossy(move up)
+}
+
+pub fn Screen.draw_mini(mut s: Screen, e: Engine, u: Ui) {
+    let k = u.tab - BEATS1
+    let page = u.mini.page[k]
+    let list = cells(u.tab, page)
+    let cur = std.num.min(u.mini.cur[k], list.len() - 1)
+    s.put(8, 24, page_title(u.tab, page), C_HEAD)
+    s.put(176, 24, "TAB ${page + 1}/${page_count(u.tab)}", C_DIM)
+    s.mini_labels(e, u.tab, page)
+    let playing = e.play != 0 && e.mini.live
+    for i in 0..list.len() {
+        let c = list[i]
+        let x = c.x * 8
+        let y = c.y * 8
+        let on = i == cur
+        let modded = c.kind == C_PAR && e.mini.mods[c.a] != 0
+        if c.kind == C_RND {
+            let set = e.cell_get(c) != 0
+            let size: u64 = if set { 6 } else { 4 }
+            s.rect(x + (8 - size) / 2, y + (8 - size) / 2, size, size, if set { C_MOD } else if (c.x - 5) % 4 == 0 { C_DIM } else { 0x0C })
+        } else if c.kind == C_STEP {
+            let set = e.cell_get(c) != 0
+            let column = if u.tab == BBSYNTH { c.y - 7 } else { c.x - 5 }
+            let section = if u.tab == BEATS1 { 0u64 } else if u.tab == BEATS2 { 1u64 } else { 2 + page / 3 }
+            let now = playing && column == e.mini.at[section]
+            let color = if now { C_PLAY } else if set { C_HEAD } else if column % 4 == 0 { C_DIM } else { 0x0C }
+            let size: u64 = if set || now { 6 } else { 4 }
+            s.rect(x + (8 - size) / 2, y + (8 - size) / 2, size, size, color)
+        } else if c.kind == C_POINT {
+            let v = e.cell_get(c)
+            s.put(x, y, if v == NO_POINT { "." } else { "O" }, if v == NO_POINT { C_DIM } else { C_TEXT })
+        } else {
+            let text = if c.kind == C_BANK {
+                "BANK ${mini_bank_name(e.mini.bank)}"
+            } else if c.kind == C_SEL {
+                "${e.cell_get(c) + 1}"
+            } else if c.kind == C_OWN {
+                own_text(e, e.mini.sel[c.a])
+            } else if c.kind == C_CHP {
+                value_of(c, e.cell_get(c))
+            } else if c.kind == C_SRC {
+                source_name(e.cell_get(c))
+            } else if c.kind == C_BYTE && c.a == M_ADSR + 1 || c.kind == C_BYTE && c.a == M_ADSR + 4 {
+                "${e.cell_get(c) * 2}"
+            } else if modded {
+                value_of(c, e.mini.val(c.a))
+            } else if u.tab == BEATS2 && c.fmt == F_TONE {
+                note_short(e.cell_get(c) + 12)
+            } else {
+                value_of(c, e.cell_get(c))
+            }
+            s.put(x, y, text, if modded || c.kind == C_SRC && e.cell_get(c) != 0 { C_MOD } else { C_TEXT })
+        }
+        if on {
+            s.rect(x, y + 8, std.num.min(c.w * 8, W - x), 1, C_CUR)
+            if c.kind == C_STEP || c.kind == C_RND {
+                s.rect(x, y - 1, 8, 1, C_CUR)
+                s.rect(x - 1, y, 1, 8, C_CUR)
+                s.rect(x + 8, y, 1, 8, C_CUR)
+            }
+        }
+    }
+    let c = list[cur]
+    let m = mod_of(c)
+    if m < NPARAM { s.put(8, 216, "M:LFO ${source_name(e.mini.mods[m].to_u64())}", C_MOD) }
+    s.put(8, 224, "Z:SET X+ARROWS:EDIT TAB:PAGE", C_TEXT)
+    if e.mini.samples.len() == 0 && u.tab <= SAMPLER { s.put(8, 232, "NO SAMPLES: assets/mini.bin", C_HEAD) }
+}
+
+priv fn Screen.mini_labels(mut s: Screen, e: Engine, tab: u64, page: u64) {
+    if (tab == BEATS1 || tab == BEATS2) && page == 3 {
+        s.put(8, 48, "CHANNEL", C_HEAD)
+        s.put(8, 64, "SAMPLE", C_HEAD)
+        let names = CH_ROWS.split(",")
+        for k in 0..NCHP { s.put(if k == CH_RVB || k == CH_LOFI || k == CH_SOLO { 8 } else { 24 }, ch_row(k) * 8, names[k].clone(), if k == CH_RVB || k == CH_LOFI { C_HEAD } else { C_TEXT }) }
+        s.put(8, 192, "WAV FILES: SAMPLES FOLDER", C_DIM)
+    } else if tab == BEATS2 && page == 2 {
+        for ch in 0..4 { s.put(8, (7 + ch * 4) * 8, ["AH", "KIN", "PLA", "91"][ch].clone(), C_HEAD) }
+        s.put(8, 192, "A LIT STEP PLAYS ANY NOTE", C_DIM)
+    } else if tab == BEATS1 {
+        s.put(176, 40, "TONE", C_DIM)
+        s.put(208, 40, "VL", C_DIM)
+        s.put(232, 40, "PAN", C_DIM)
+        for r in 0..8 { s.put(8, (7 + r * 2) * 8, dec(page * 8 + r + 1, 2), C_HEAD) }
+        s.put(136, 192, "STEPS", C_DIM)
+    } else if tab == BEATS2 {
+        for ch in 0..4 { s.put(8, (7 + ch * 4) * 8, ["AH", "KIN", "PLA", "91"][ch].clone(), C_HEAD) }
+        if page == 0 { s.put(184, 40, "VOL PAN", C_DIM) }
+        s.put(8, 192, "LEN", C_DIM)
+        s.put(96, 192, "RANDOM", C_DIM)
+    } else if tab == SAMPLER {
+        for col in 0..2 { s.put(8 + col * 128, 44, "  SM NOTE VL PN", C_DIM) }
+        for i in 0..32 { s.put(8 + (i / 16) * 128, (7 + i % 16) * 8, dec(i + 1, 2), if i % 4 == 0 { C_HEAD } else { C_DIM }) }
+        s.put(8, 200, "CH VOL", C_DIM)
+        s.put(120, 200, "PAN", C_DIM)
+    } else if tab == BBSYNTH {
+        let i = page / 3
+        if page % 3 == 0 {
+            s.put(40, 44, "ON NOTE CUT MD  RES MD", C_DIM)
+            for r in 0..16 { s.put(8, (7 + r) * 8, dec(r + 1, 2), if r % 4 == 0 { C_HEAD } else { C_DIM }) }
+            s.put(8, 200, "LEN", C_DIM)
+            s.put(96, 200, "RANDOM", C_DIM)
+        } else {
+            let names = SYN_NAMES.split(",")
+            let first: u64 = if page % 3 == 1 { 0 } else { 6 }
+            let last: u64 = if page % 3 == 1 { 6 } else { SYN_N }
+            for k in first..last {
+                let y = syn_row(page % 3, k)
+                let head = k == 6 || k == 10 || k == 15
+                s.put(if head || k < 6 { 8 } else { 24 }, y * 8, names[k].clone(), if head { C_HEAD } else { C_TEXT })
+                let m = e.mini.mods[P_SYN + i * SYN_N + k].to_u64()
+                if m != 0 { s.put(200, y * 8, source_name(m), C_MOD) }
+            }
+        }
+    } else if page == 0 {
+        s.put(40, 48, "WAVE  RATE  DEP  MID", C_DIM)
+        for v in 0..8 {
+            s.put(8, (8 + v * 2) * 8, "L${v + 1}", C_HEAD)
+            let h = std.f64.round(e.mini.src[1 + v] * 32.0).to_u64()
+            s.rect(208, (8 + v * 2) * 8 + 2, 33, 4, 0x0C)
+            s.rect(208 + h, (8 + v * 2) * 8, 2, 8, C_MOD)
+        }
+    } else {
+        // grafico del envelope: 17 columnas por 16 alturas
+        let env = page - 1
+        for c in 0..ENV_COLS {
+            for h in 0..16 { s.rect((7 + c) * 8 + 3, (21 - h) * 8 + 3, 1, 1, 0x0C) }
+        }
+        for px in 0..(ENV_COLS - 1) * 8 {
+            let v = e.mini.env_at(env, px.to_f64() / ((ENV_COLS - 1) * 8).to_f64())
+            let y = 21 * 8 + 3 - std.f64.round(v * 120.0).to_u64()
+            s.rect(7 * 8 + 3 + px, y, 2, 2, C_MOD)
+        }
+        for c in 0..ENV_COLS {
+            let v = e.mini.env[env * ENV_COLS + c].to_u64()
+            if v != NO_POINT { s.rect((7 + c) * 8 + 1, (21 - v) * 8 + 1, 5, 5, C_TEXT) }
+        }
+        if e.mini.par[P_ENV + env * 4] != 0 && e.play != 0 {
+            let at = std.f64.round(e.mini.src[9 + env] * 120.0).to_u64()
+            s.rect(16, 21 * 8 + 3 - at, 24, 2, C_PLAY)
+        }
+        s.put(8, 200, "ON", C_DIM)
+        s.put(72, 200, "LOOP", C_DIM)
+        s.put(128, 200, "SMOOTH", C_DIM)
+        s.put(8, 208, "ST", C_DIM)
+    }
+}

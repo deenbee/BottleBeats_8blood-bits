@@ -1,0 +1,85 @@
+/// La pestana KEYS (los atajos de teclado) y los textos que se pueden clickear.
+namespace beats
+
+/// Renglones de la pagina: tecla, que hace, y la accion al clickearlo (0 = ninguna).
+priv fn key_rows() -> Vec<(str, str, u64)> {
+    [
+        ("SPACE", "PLAY / STOP PATTERN", 1), ("ENTER", "PLAY / STOP SONG", 2), ("Q  W", "PREVIOUS / NEXT TAB", 3)
+        ("F1-F10", "GO TO A TAB", 0), ("ARROWS", "MOVE THE CURSOR", 0), ("Z", "SET / PREVIEW  (A)", 4)
+        ("X+ARROWS", "CHANGE THE VALUE", 0), ("X", "BACK / REPEAT  (B)", 5), ("TAB", "NEXT PAGE", 6)
+        ("PGUP PGDN", "CHANGE PATTERN", 7), ("+  -", "TEMPO", 8), ("M", "MUTE / SET LFO-ENV", 9)
+        ("B", "NEXT DRUM BANK", 10), ("A  S", "NOTE DOWN / UP", 0), ("E", "END OF SONG HERE", 0)
+        ("CTRL+C", "COPY PATTERN", 11), ("CTRL+V", "PASTE PATTERN", 12)
+    ]
+}
+
+const KEY_TOP: u64 = 6
+
+pub fn Screen.draw_keys(mut s: Screen) {
+    s.text(3, 4, "KEYBOARD SHORTCUTS", RED)
+    let rows = key_rows()
+    for i in 0..rows.len() {
+        let (key, what, _) = rows[i].clone()
+        s.text(1, KEY_TOP + i, key, RED)
+        s.text(11, KEY_TOP + i, what, WHITE)
+    }
+    s.text(3, 24, "CELLS AND LISTS: CLICK", GRAY)
+    s.text(3, 25, "NUMBERS: DRAG UP OR DOWN", GRAY)
+    s.text(1, 28, "CLICK A LINE TO DO IT", WHITE)
+}
+
+/// Que hace un clic en el renglon `y` de KEYS; `right` es la mitad derecha.
+pub fn Ui.keys_click(mut u: Ui, mut e: Engine, y: u64, right: bool) {
+    let rows = key_rows()
+    if y < KEY_TOP || y >= KEY_TOP + rows.len() { return }
+    let (_, _, act) = rows[y - KEY_TOP].clone()
+    match act {
+        1 => u.apply(mut e, .Play(false))
+        2 => u.apply(mut e, .Play(true))
+        3 => u.apply(mut e, .TabBy(if right { 1u64 } else { 9u64 }))
+        4 => u.press(mut e, B_A)
+        5 => u.press(mut e, B_B)
+        6 => u.apply(mut e, .Page)
+        7 => u.apply(mut e, .Pattern(if right { 1u64 } else { 31u64 }))
+        8 => u.apply(mut e, .Bpm(!right))
+        9 => u.apply(mut e, .Mute)
+        10 => u.apply(mut e, .Bank)
+        11 => u.apply(mut e, .Copy)
+        12 => u.apply(mut e, .Paste)
+        _ => {}
+    }
+}
+
+/// Clic en el titulo (patron y tempo) o en la linea de ayuda. Devuelve si lo atendio.
+pub fn Ui.text_click(mut u: Ui, mut e: Engine, x: u64, y: u64) -> bool {
+    if y == 1 && x >= 14 && x < 21 {
+        u.apply(mut e, .Pattern(if x < 18 { 31u64 } else { 1u64 }))
+        return true
+    }
+    if y == 1 && x >= 21 && x < 25 {
+        u.apply(mut e, .Bpm(x >= 23))
+        return true
+    }
+    if y != 28 || x < 1 || is_mini(u.tab) || u.tab == KEYS || u.tab == ABOUT { return false }
+    let line = if e.lang == 1 { spanish(help_line(u)) } else { help_line(u).clone() }
+    // la accion es la del ultimo "TECLA:" que empieza antes del punto clickeado
+    let at = x - 1
+    let pos = 0u64
+    let key = ""
+    for word in line.split(" ") {
+        if pos > at { break }
+        let parts = word.split(":")
+        if parts.len() > 1 { key = parts[0].clone() }
+        pos += word.len() + 1
+    }
+    if key == "Z" {
+        u.press(mut e, B_A)
+    } else if key == "X" {
+        u.press(mut e, B_B)
+    } else if key == "TAB" {
+        u.apply(mut e, .Page)
+    } else if key == "SPACE" || key == "ESPACIO" {
+        u.apply(mut e, .Play(false))
+    }
+    true
+}

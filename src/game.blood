@@ -1,0 +1,526 @@
+/// La pestana GAM: el menu y Bottle Shooter, con sus salas. Portado de src/game.asm y src/rooms.asm.
+namespace beats
+
+/// Los records van en la memoria de guardado, fuera de la cancion, como en la consola.
+pub const SHOOTER_BEST: u64 = 0x7902
+pub const RACE_BEST: u64 = 0x7906
+const FIELD_TOP: u64 = 48
+const FLOOR: u64 = 200
+const BOMB: u64 = 7
+
+@derive(Copy)
+pub struct Bottle { kind: u64 = 0, x: u64 = 0, y: u64 = 0, hp: u64 = 0, flash: u64 = 0 }
+
+@derive(Copy)
+pub struct Shot { x: u64 = 0, y: u64 = 0, dx: u64 = 0 }
+
+@derive(Copy)
+pub struct Spark { t: u64 = 0, x: u64 = 0, y: u64 = 0, vx: u64 = 0, vy: u64 = 0 }
+
+pub struct Game {
+    pub mode: u64 = 0
+    pub sel: u64 = 0
+    on: bool = false
+    over: bool = false
+    cool: u64 = 0
+    combo: u64 = 0
+    /// Puntaje dividido por 10.
+    score: u64 = 0
+    new_best: bool = false
+    triple: u64 = 0
+    slow: u64 = 0
+    slowc: u64 = 0
+    shake: u64 = 0
+    shift: u64 = 0
+    rot: u64 = 0
+    lives: u64 = 3
+    level: u64 = 0
+    mult: u64 = 1
+    next: u64 = 40
+    x: u64 = 116
+    last_step: u64 = 255
+    fire_new: bool = false
+    bottles: Vec<Bottle> = Vec.filled(8, Bottle {})
+    shots: Vec<Shot> = Vec.filled(9, Shot {})
+    sparks: Vec<Spark> = Vec.filled(8, Spark {})
+    /// La sala cargada (255 ninguna) y quien la cruza, en medios puntos desde su lado.
+    room: u64 = 255
+    walk_who: u64 = 0
+    walk_x: i64 = -296
+    walk_left: bool = false
+    /// Los mapas de las salas y las tablas de los que cruzan.
+    rooms: Vec<u8> = []
+    walk_pal: Vec<u8> = []
+    walk_tab: Vec<u8> = []
+}
+
+priv fn Game.load(mut g: Game) {
+    if g.rooms.len() != 0 { return }
+    try {
+        g.rooms.push_hex_decoded(beats.nes.rooms())?
+        g.walk_pal.push_hex_decoded(beats.nes.walk_pal())?
+        let _ = g.walk_tab.push_hex_decoded(beats.nes.walk_tab())?
+    } catch {
+        std.Malformed { .. } => {}
+    }
+}
+
+priv fn Game.reset(mut g: Game, vis_step: u64) {
+    g.load()
+    g.on = true
+    g.over = false
+    g.cool = 0
+    g.combo = 0
+    g.score = 0
+    g.new_best = false
+    g.triple = 0
+    g.slow = 0
+    g.shake = 0
+    g.shift = 0
+    g.rot = 0
+    g.lives = 3
+    g.level = 1
+    g.mult = 1
+    g.next = 40
+    g.x = 116
+    g.last_step = vis_step
+    g.fire_new = false
+    g.bottles = Vec.filled(8, Bottle {})
+    g.shots = Vec.filled(9, Shot {})
+    g.sparks = Vec.filled(8, Spark {})
+    g.room = 255
+}
+
+pub fn Ui.game_press(mut u: Ui, mut e: Engine, new: u64) {
+    match u.game.mode {
+        G_MENU => {
+            if new & (B_U | B_D) != 0 { u.game.sel = step_to(u.game.sel, new, B_U, B_D, 2) }
+            if u.game.sel == 1 { u.race.track = step_to(u.race.track, new, B_L, B_R, TRACKS - 1) }
+            if new & B_A == 0 { return }
+            match u.game.sel {
+                0 => {
+                    u.game.mode = G_SHOOTER
+                    e.trigs = 0
+                    u.game.reset(e.vis_step)
+                }
+                1 => u.race_start(mut e)
+                _ => u.game.mode = G_ABOUT
+            }
+        }
+        G_SHOOTER => {
+            if new & B_B != 0 { u.game.mode = G_MENU }
+            if new & B_A != 0 { u.game.fire_new = true }
+        }
+        G_RESULT => {
+            if u.game.cool != 0 { return }
+            if new & B_A != 0 { u.race_start(mut e) } else if new & B_B != 0 { u.game.mode = G_MENU }
+        }
+        G_ABOUT => if new & (B_A | B_B) != 0 { u.game.mode = G_MENU }
+        _ => {}
+    }
+}
+
+pub fn Ui.game_click(mut u: Ui, mut e: Engine, y: u64) {
+    if u.game.mode == G_ABOUT {
+        let link = about_link(y)
+        if link == "" { u.game.mode = G_MENU } else { u.open_url = link }
+        return
+    }
+    if u.game.mode == G_MENU {
+        if y < 10 || y > 19 { return }
+        if y == 16 {
+            // el nombre de la pista: pasa a la siguiente
+            u.game.sel = 1
+            u.race.track = (u.race.track + 1) % TRACKS
+            return
+        }
+        u.game.sel = std.num.min((y - 10) / 4, 2)
+    } else if u.game.mode == G_RACE {
+        return
+    }
+    u.game_press(mut e, B_A)
+    u.game.fire_new = false
+    if u.game.mode == G_SHOOTER && y < 6 { u.game.mode = G_MENU }
+}
+
+pub fn Ui.game_frame(mut u: Ui, mut e: Engine) {
+    match u.game.mode {
+        G_SHOOTER => {
+            u.game.frame(mut e, u.pad)
+            u.game.room_frame(mut e)
+        }
+        G_RACE => u.race_frame(mut e)
+        G_RESULT => if u.game.cool > 0 { u.game.cool -= 1 }
+        _ => {}
+    }
+}
+
+priv fn kind_cum(k: u64) -> u64 { [58u64, 78, 88, 97, 105, 109, 128][k] }
+priv fn kind_hp(k: u64) -> u64 { if k == 5 { 3 } else { 1 } }
+priv fn kind_pts(k: u64) -> u64 { [1u64, 2, 3, 2, 5, 10, 0][k - 1] }
+priv fn kind_pal(k: u64) -> u64 { [2u64, 3, 1, 0, 3, 1, 0][k - 1] }
+
+/// Caida por cuadro x 256 del tipo `k` en el nivel `level`.
+priv fn speed(k: u64, level: u64) -> u64 {
+    let mult = [100u64, 75, 95, 90, 60, 170, 110][k - 1]
+    (256 * (450 + 125 * level) * mult + 50000) / 100000
+}
+
+priv fn Game.frame(mut g: Game, mut e: Engine, pad: u64) {
+    let fired = g.fire_new
+    g.fire_new = false
+    if !g.on {
+        g.reset(e.vis_step)
+        return
+    }
+    if g.over {
+        g.shift = 0
+        g.particles()
+        if g.cool > 0 {
+            g.cool -= 1
+        } else if fired {
+            g.reset(e.vis_step)
+        }
+        return
+    }
+    g.rot = (g.rot + 1) & 255
+    g.shift = 0
+    if g.shake > 0 {
+        g.shake -= 1
+        g.shift = (g.shake & 1) * 2
+    }
+    if pad & B_R != 0 && g.x < 217 { g.x += 3 }
+    if pad & B_L != 0 && g.x >= 17 { g.x -= 3 }
+    if g.rot & 1 == 0 {
+        if g.triple > 0 { g.triple -= 1 }
+        if g.slow > 0 { g.slow -= 1 }
+    }
+    if g.cool > 0 { g.cool -= 1 }
+    g.spawn(mut e)
+    // disparo: al pulsar A, o en cada corchea si se mantiene
+    if fired && g.cool == 0 { g.fire() }
+    if e.vis_step != g.last_step {
+        g.last_step = e.vis_step
+        if e.vis_step & 1 == 0 && e.play != 0 && pad & B_A != 0 && g.cool == 0 { g.fire() }
+    }
+    g.move_shots(mut e)
+    g.move_bottles()
+    g.particles()
+}
+
+/// Cada paso con sonidos puede soltar una botella.
+priv fn Game.spawn(mut g: Game, mut e: Engine) {
+    if e.trigs == 0 { return }
+    let chance = e.trigs + 4
+    e.trigs = 0
+    if e.random() & 15 >= chance { return }
+    // mas botellas a la vez en niveles altos
+    let slots = std.num.min(g.level / 2 + 4, 8)
+    for k in 0..slots {
+        let i = slots - 1 - k
+        if g.bottles[i].kind != 0 { continue }
+        let r = e.roll() & 127
+        let kind: u64 = 0
+        while kind < 6 && r >= kind_cum(kind) { kind += 1 }
+        let x = (e.roll() ^ g.x) & 255
+        if x >= 208 { x -= 104 }
+        g.bottles[i] = Bottle { kind: kind + 1, x: x + 20, y: FIELD_TOP * 256, hp: kind_hp(kind + 1), flash: 0 }
+        return
+    }
+}
+
+priv fn Game.fire(mut g: Game) {
+    g.cool = 8
+    g.one_shot(0)
+    if g.triple != 0 {
+        g.one_shot(254)
+        g.one_shot(2)
+    }
+}
+
+priv fn Game.one_shot(mut g: Game, dx: u64) {
+    for k in 0..9 {
+        let i = 8 - k
+        if g.shots[i].y == 0 {
+            g.shots[i] = Shot { x: g.x + 8, y: 194, dx }
+            return
+        }
+    }
+}
+
+priv fn Game.move_shots(mut g: Game, mut e: Engine) {
+    for k in 0..9 {
+        let i = 8 - k
+        let s = g.shots[i]
+        if s.y == 0 { continue }
+        s.y -= 5
+        s.x = (s.x + s.dx) & 255
+        if s.y < FIELD_TOP || s.x < 12 || s.x >= 240 {
+            g.shots[i].y = 0
+            continue
+        }
+        g.shots[i] = s
+        for j in 0..8 {
+            let b = g.bottles[7 - j]
+            if b.kind == 0 { continue }
+            if (s.x + 262 - b.x) & 255 < 13 && (s.y + 262 - b.y / 256) & 255 < 22 {
+                g.shots[i].y = 0
+                g.hit(mut e, 7 - j)
+                break
+            }
+        }
+    }
+}
+
+priv fn Game.hit(mut g: Game, mut e: Engine, i: u64) {
+    g.bottles[i].flash = 6
+    if g.bottles[i].hp > 1 {
+        g.bottles[i].hp -= 1
+        g.burst(i, 2)
+        return
+    }
+    let kind = g.bottles[i].kind
+    g.bottles[i].kind = 0
+    g.burst(i, 5)
+    if kind == BOMB {
+        g.combo = 0
+        g.mult = 1
+        g.shake = 14
+        g.lives -= 1
+        if g.lives == 0 { g.end(mut e) }
+        return
+    }
+    if kind == 3 { g.triple = 150 }
+    if kind == 4 { g.slow = 120 }
+    g.combo = std.num.min(g.combo + 1, 255)
+    g.mult = std.num.min(1 + g.combo / 5, 8)
+    g.score = std.num.min(g.score + kind_pts(kind) * g.mult, 65535)
+    // nivel: cada uno pide 400 puntos mas que el anterior
+    while g.level < 10 && g.score >= g.next {
+        g.level += 1
+        g.next += 40 * g.level
+    }
+}
+
+priv fn Game.end(mut g: Game, mut e: Engine) {
+    g.over = true
+    g.cool = 40
+    g.shift = 0
+    if g.score > e.best(SHOOTER_BEST) {
+        e.set_best(SHOOTER_BEST, g.score)
+        g.new_best = true
+    }
+}
+
+priv fn Game.burst(mut g: Game, b: u64, count: u64) {
+    let left = count
+    let from = g.bottles[b]
+    let vx = [254u64, 2, 255, 1, 0, 254, 1, 2]
+    let vy = [255u64, 255, 254, 254, 253, 0, 255, 254]
+    for k in 0..8 {
+        let i = 7 - k
+        if g.sparks[i].t != 0 { continue }
+        g.sparks[i] = Spark { t: 20, x: from.x, y: (from.y / 256 + 4) & 255, vx: vx[i], vy: vy[i] }
+        left -= 1
+        if left == 0 { return }
+    }
+}
+
+priv fn Game.particles(mut g: Game) {
+    for i in 0..8 {
+        let p = g.sparks[i]
+        if p.t == 0 { continue }
+        p.t -= 1
+        p.x = (p.x + p.vx) & 255
+        p.y = (p.y + p.vy) & 255
+        if p.t & 3 == 0 { p.vy = (p.vy + 1) & 255 }
+        g.sparks[i] = p
+    }
+}
+
+priv fn Game.move_bottles(mut g: Game) {
+    // con hielo se mueven uno de cada tres cuadros
+    if g.slow != 0 {
+        g.slowc += 1
+        if g.slowc < 3 { return }
+        g.slowc = 0
+    }
+    for i in 0..8 {
+        let b = g.bottles[i]
+        if b.flash > 0 { b.flash -= 1 }
+        if b.kind != 0 {
+            if b.kind == 3 && g.rot & 3 == 0 {
+                if (b.y / 256) & 16 != 0 { b.x += 1 } else if b.x > 0 { b.x -= 1 }
+            }
+            b.y += speed(b.kind, g.level)
+            if b.y / 256 >= FLOOR {
+                if b.kind != BOMB {
+                    // se escapo una botella buena
+                    g.combo = 0
+                    g.mult = 1
+                }
+                b.kind = 0
+            }
+        }
+        g.bottles[i] = b
+    }
+}
+
+priv fn Game.walk_in(mut g: Game, mut e: Engine) {
+    g.walk_x = -296
+    g.walk_left = e.random() & 1 != 0
+}
+
+/// Carga la sala del nivel y mueve al que la cruza.
+priv fn Game.room_frame(mut g: Game, mut e: Engine) {
+    if g.level == 0 || g.walk_tab.len() == 0 { return }
+    let room = (g.level - 1) % 6
+    if g.room == 255 { g.walk_in(mut e) }
+    g.room = room
+    let speed = g.walk_tab[g.walk_who * 3 + 2].to_u64().to_i64()
+    g.walk_x += speed
+    if g.walk_x >= 512 {
+        g.walk_who = (g.walk_who + 1) % beats.nes.WALK_N
+        g.walk_in(mut e)
+    }
+}
+
+/// Puntaje guardado dividido por 10: cinco cifras y un cero.
+pub fn score_text(v: u64) -> str { "${dec(v, 5)}0" }
+
+pub fn Screen.draw_shooter(mut s: Screen, e: Engine, u: Ui) {
+    let g = u.game
+    let message = g.over || e.play == 0
+    if g.room != 255 && g.rooms.len() == 6 * 768 {
+        let base = g.room * 768
+        for row in 0..22 {
+            if message && row >= 8 && row < 12 { continue }
+            for x in 0..32 { s.map[(6 + row) * 32 + x] = g.rooms[base + row * 32 + x] }
+        }
+        for i in 0..64 { s.map[960 + i] = g.rooms[base + 704 + i] }
+        // bajo un mensaje, la paleta del texto
+        if message {
+            for i in 0..8 {
+                s.map[984 + i] = s.map[984 + i] & 0x0F
+                s.map[992 + i] = s.map[992 + i] & 0xF0
+            }
+        }
+        s.bg_bank = CHR_ROOM + g.room
+        for i in 0..16 {
+            s.pal[i] = s.room_color(g.room, i)
+        }
+    }
+    s.scroll = g.shift
+    // en las salas solo hay letras blancas
+    s.text(2, 4, "SCORE ${score_text(g.score)}", WHITE)
+    s.text(19, 4, "BEST ${score_text(e.best(SHOOTER_BEST))}", WHITE)
+    s.text(2, 5, "LIVES ${hex1(g.lives)}", WHITE)
+    s.text(11, 5, "LEVEL ${dec(g.level, 3)}", WHITE)
+    if g.mult >= 2 { s.text(22, 5, "COMBO X${hex1(g.mult)}", WHITE) }
+    if g.over {
+        s.text(4, 14, "       GAME OVER", WHITE)
+        s.text(4, 16, if g.new_best { "NEW RECORD! Z: PLAY AGAIN" } else { "     Z: PLAY AGAIN" }, WHITE)
+    } else if e.play == 0 {
+        s.text(4, 14, "  SPACE: PLAY THE SONG", WHITE)
+        s.text(4, 16, "BOTTLES FALL TO THE BEAT", WHITE)
+    }
+    s.text(1, 28, "Z:SHOOT SPACE:MUSIC X:MENU", WHITE)
+    let cannon: u64 = if g.triple != 0 { 1 } else { 0 }
+    for k in 0..3 { s.sprite(g.x + k * 8, 204, 21 + k, cannon) }
+    for i in 0..8 {
+        let b = g.bottles[i]
+        if b.kind == 0 || b.flash & 2 != 0 { continue }
+        let tile = 7 + (b.kind - 1) * 2
+        s.sprite(b.x, b.y / 256, tile, kind_pal(b.kind))
+        s.sprite(b.x, b.y / 256 + 8, tile + 1, kind_pal(b.kind))
+    }
+    for i in 0..9 { if g.shots[i].y > 0 { s.sprite(g.shots[i].x, g.shots[i].y, 24, 1) } }
+    for i in 0..8 { if g.sparks[i].t != 0 { s.sprite(g.sparks[i].x, g.sparks[i].y, 25, i & 3) } }
+    s.draw_walker(g)
+}
+
+priv fn Screen.draw_walker(mut s: Screen, g: Game) {
+    if g.room == 255 || g.walk_tab.len() == 0 { return }
+    let x = g.walk_x >> 1
+    let open = x & 8 != 0
+    let tile = g.walk_tab[g.walk_who * 3].to_u64()
+    let dog = g.walk_tab[g.walk_who * 3 + 1] != 0
+    s.walk_part(g, tile, x, if open { 157 } else { 156 }, 4)
+    let legs = tile + if open { 12u64 } else { 18u64 }
+    s.walk_part(g, legs, x, 188, 2)
+    if dog { s.walk_part(g, legs + 12, x + 24, 188, 2) }
+}
+
+/// `rows` filas de tres sprites desde `tile`.
+priv fn Screen.walk_part(mut s: Screen, g: Game, tile: u64, x: i64, y: i64, rows: u64) {
+    for r in 0..rows {
+        for c in 0..3 {
+            let t = tile + r * 3 + c
+            let at = x + c.to_i64() * 8
+            if at < 0 || at > 255 { continue }
+            let pal = g.walk_pal[t - beats.nes.WALK_TILE].to_u64()
+            if !g.walk_left {
+                s.sprite_at(at, y + r.to_i64() * 8, t, pal)
+            } else if at <= 248 {
+                s.sprite_at(248 - at, y + r.to_i64() * 8, t, pal | 64)
+            }
+        }
+    }
+}
+
+/// El menu, ABOUT y el resultado de la carrera.
+pub fn Screen.draw_game_text(mut s: Screen, u: Ui, e: Engine) {
+    let g = u.game
+    match g.mode {
+        G_ABOUT => {
+            s.draw_about()
+            s.text(3, 24, "CLICK A LINK TO OPEN IT", GRAY)
+            s.text(3, 26, "Z: BACK", GRAY)
+        }
+        G_RESULT => {
+            s.text(11, 8, "TIME UP", RED)
+            s.text(8, 11, "SCORE  ${score_text(u.race.score)}", WHITE)
+            s.text(8, 13, "BEST   ${score_text(e.best(RACE_BEST))}", WHITE)
+            s.text(8, 15, "STAGE  ${dec(u.race.stage, 3)}", WHITE)
+            s.text(8, 17, "TRACK  ${place_name(u.race.track)}", WHITE)
+            if u.race.new_best { s.text(10, 18, "NEW RECORD!", RED) }
+        }
+        _ => {
+            s.text(5, 7, "CHOOSE A GAME", WHITE)
+            s.text(5, 10, "BOTTLE SHOOTER", RED)
+            s.text(5, 11, "SHOOT TO THE BEAT", WHITE)
+            s.text(5, 14, "BOTTLE RACER", RED)
+            s.text(5, 15, "DODGE THE BOTTLES", WHITE)
+            s.text(5, 16, "TRACK < ${place_name(u.race.track)} >", if g.sel == 1 { WHITE } else { GRAY })
+            s.text(5, 18, "ABOUT", RED)
+            s.text(5, 19, "CREDITS, DONATE AND GITHUB", WHITE)
+            s.sprite(24, g.sel * 32 + 80, 5, 1)
+        }
+    }
+}
+
+/// Los creditos, la donacion y el repositorio; cada enlace se puede clickear.
+pub fn Screen.draw_about(mut s: Screen) {
+    s.text(3, 4, "BOTTLE BEATS - BLOOD EDIT", RED)
+    s.text(3, 6, "ALL WRITTEN IN BLOOD", WHITE)
+    s.text(3, 7, "HTTPS://BLOOD-LANG.ORG/", WHITE)
+    s.text(3, 10, "CREATOR", RED)
+    s.text(3, 11, "DANUBIO RODRIGUEZ  2026", WHITE)
+    s.text(3, 12, "GITHUB.COM/DEENBEE", WHITE)
+    s.text(3, 15, "DONATE - SUPPORT THE PROJECT", RED)
+    s.text(3, 16, "PAYPAL.ME/DNBSTARTREK", WHITE)
+    s.text(3, 19, "THIS EDITION", RED)
+    s.text(3, 20, "GITHUB.COM/DEENBEE/", WHITE)
+    s.text(3, 21, "BOTTLEBEATS_8BLOOD-BITS", WHITE)
+}
+
+/// El enlace de ABOUT que hay en el renglon `y`, o vacio.
+pub fn about_link(y: u64) -> str {
+    match y {
+        7 => "https://blood-lang.org/"
+        12 => "https://github.com/deenbee"
+        16 => "https://www.paypal.com/paypalme/dnbstartrek"
+        20 | 21 => "https://github.com/deenbee/BottleBeats_8blood-bits"
+        _ => ""
+    }
+}

@@ -1,11 +1,23 @@
-/// Las pestanas MIX, SNG y DEM.
+/// Las pantallas de cada pestana, como las dibuja src/main.asm de la NES.
 namespace beats
 
 pub const SEQ: u64 = 0
+pub const TRK: u64 = 1
+pub const ROL: u64 = 2
+pub const SYN: u64 = 3
 pub const MIX: u64 = 4
 pub const LIV: u64 = 5
 pub const SNG: u64 = 6
 pub const DEM: u64 = 7
+pub const GAM: u64 = 8
+pub const OPT: u64 = 9
+
+/// Modos de la pestana GAM.
+pub const G_MENU: u64 = 0
+pub const G_SHOOTER: u64 = 1
+pub const G_RACE: u64 = 2
+pub const G_RESULT: u64 = 3
+pub const G_ABOUT: u64 = 4
 
 pub fn tab_name(i: u64) -> str {
     match i {
@@ -17,7 +29,15 @@ pub fn tab_name(i: u64) -> str {
         5 => "LIV"
         6 => "SNG"
         7 => "DEM"
-        _ => "GAM"
+        8 => "GAM"
+        9 => "OPT"
+        10 => "BT1"
+        11 => "BT2"
+        12 => "SMP"
+        13 => "SYB"
+        14 => "LFO"
+        15 => "KEY"
+        _ => "ABT"
     }
 }
 
@@ -32,9 +52,27 @@ pub fn fixed(lane: u64) -> bool {
 /// Donde guarda la cancion la atenuacion de una fila (0 = volumen maximo).
 pub fn mix_at(lane: u64) -> u64 { if lane < LANE2 { S_MIX + lane } else { S_MIX2 + lane - LANE2 } }
 
-priv fn dec3(v: u64) -> str { "${v / 100}${v / 10 % 10}${v % 10}" }
+pub fn dec(v: u64, digits: u64) -> str {
+    let d: u64 = 1
+    for _i in 1..digits { d *= 10 }
+    let out = ""
+    while d > 0 {
+        std.text.push_byte(mut out, (48 + v / d % 10).to_u8())
+        d = d / 10
+    }
+    out
+}
 
-priv fn pat_name(p: u64) -> str {
+pub fn num(v: u64) -> str { "$v" }
+
+pub fn hex1(v: u64) -> str {
+    let x = v & 15
+    let out = ""
+    std.text.push_byte(mut out, (if x < 10 { 48 + x } else { 55 + x }).to_u8())
+    out
+}
+
+pub fn pat_name(p: u64) -> str {
     let out = ""
     std.text.push_byte(mut out, (65 + p / 8).to_u8() & 127)
     std.text.push_u64(mut out, p % 8 + 1)
@@ -62,17 +100,420 @@ pub fn Meters.update(mut m: Meters, e: Engine, page: u64) {
             m.hold[i] = 30
         } else if m.hold[i] > 0 {
             m.hold[i] -= 1
-        } else {
+        } else if m.peak[i] > 0 {
             m.hold[i] = 4
             m.peak[i] -= 1
         }
     }
 }
 
-pub fn Screen.draw_mix(mut s: Screen, e: Engine, u: Ui) {
-    for i in 0..64 { s.map[960 + i] = s.mix_colors[i] }
+/// Titulo, patron, tempo y barra de pestanas. En la barra entran ocho: de LIV en adelante se corre.
+pub fn Screen.header(mut s: Screen, e: Engine, tab: u64, bar: bool) {
+    let word = match e.play {
+        0 => "STOP"
+        1 => "PLAY"
+        _ => "SONG"
+    }
+    s.text(1, 1, "BOTTLE BEATS", if bar { RED } else { WHITE })
+    s.text(14, 1, "PAT ${pat_name(e.cur_pat)} ${dec(e.bpm(), 3)} $word", WHITE)
+    if !bar || s.side || tab >= BEATS1 { return }
+    let first = first_tab(tab)
+    for i in 0..8 { s.text(1 + i * 4, 2, tab_name(first + i), if first + i == tab { RED } else { WHITE }) }
+}
+
+/// Primera pestana que se ve en la barra.
+pub fn first_tab(tab: u64) -> u64 { if tab >= OPT { 2 } else if tab >= LIV { 1 } else { 0 } }
+
+pub fn help_line(u: Ui) -> str {
+    match u.tab {
+        SEQ => "Z:STEP  X+UP:ACCENT/NOTE"
+        TRK => "Z:NOTE/OFF  X+ARROWS:EDIT"
+        ROL => "Z:NOTE X+U/D:INST L/R:TRACK"
+        SYN => if u.syn_synth { "ARROWS:EDIT  Z:PREVIEW/OK" } else { "Z:LISTEN  X+ARROWS:EDIT" }
+        MIX => if u.mix_mini { "L/R:VOLUME Z:MUTE TAB:PAGE" } else { "L/R:VOLUME Z:MUTE X+Z:SOLO" }
+        LIV => if u.live_page == 0 { "Z:SET X:REPEAT TAB:EFFECTS" } else { "ARROWS:EDIT  TAB:NEXT PAGE" }
+        SNG => "X+ARROWS:EDIT  Z:END OF SONG"
+        DEM => "Z:LOAD"
+        GAM => match u.game.mode {
+            G_MENU => "Z:PLAY  UP/DOWN:CHOOSE"
+            G_SHOOTER => "Z:SHOOT SPACE:MUSIC X:MENU"
+            G_RESULT => "Z:RACE AGAIN  X:MENU"
+            _ => "X:BACK TO MENU"
+        }
+        _ => "Z:SELECT  LEFT/RIGHT:CHANGE"
+    }
+}
+
+/// La pantalla de la pestana elegida, igual que en la consola.
+pub fn Screen.draw(mut s: Screen, e: Engine, u: Ui, error: u32) {
+    s.es = e.lang == 1
+    s.clear()
+    if u.splash.on {
+        s.draw_splash(u.splash)
+        return
+    }
+    if u.tab == GAM && u.game.mode == G_RACE {
+        s.draw_race(e, u)
+        return
+    }
+    // en una sala del juego no hay barra: la sala ocupa desde la fila 6
+    let room = u.tab == GAM && u.game.mode == G_SHOOTER
+    s.header(e, u.tab, !room)
+    if room {
+        s.draw_shooter(e, u)
+    } else {
+        // la botella salta con cada negra
+        let y: u64 = if e.play != 0 && e.vis_step & 3 == 0 { 205 } else { 208 }
+        s.sprite(247, y, 7, 2)
+        s.sprite(247, y + 8, 8, 2)
+    }
+    if error != 0 {
+        s.text(1, 28, "NO AUDIO: ERROR $error", RED)
+    } else if !room {
+        if u.tab < BEATS1 { s.text(1, 28, help_line(u), WHITE) }
+        if u.tab == ABOUT { s.text(1, 28, "CLICK A LINK TO OPEN IT", GRAY) }
+    }
+    match u.tab {
+        SEQ => s.draw_seq(e, u)
+        TRK => s.draw_trk(e, u)
+        ROL => s.draw_rol(e, u)
+        SYN => if u.syn_synth { s.draw_synth(e, u) } else { s.draw_syn(e, u) }
+        MIX => s.draw_mix(e, u)
+        LIV => s.draw_liv(e, u)
+        SNG => s.draw_song(e, u)
+        DEM => s.draw_demo(u)
+        GAM => if !room { s.draw_game_text(u, e) }
+        BEATS1 | BEATS2 | SAMPLER | BBSYNTH | LFOTAB => {}
+        KEYS => s.draw_keys()
+        ABOUT => s.draw_about()
+        _ => s.draw_options(e, u)
+    }
+    // el banco de bateria es propio de la PC
+    if u.tab == SEQ || u.tab == MIX && !u.mix_mini { s.text(1, 29, "B:BANK ${bank_name(e.bank)}", GRAY) }
+    s.compose()
+    if is_mini(u.tab) { s.draw_mini(e, u) }
+    if u.tab == SYN && u.syn_synth { s.draw_wave(e) }
+}
+
+pub fn bank_name(bank: u64) -> str {
+    match bank {
+        1 => "808"
+        2 => "909"
+        3 => "C64"
+        4 => "DRUM SYNTH"
+        _ => "NES"
+    }
+}
+
+priv fn Screen.draw_seq(mut s: Screen, e: Engine, u: Ui) {
+    s.colors(AT_SEQ)
+    let cur = u.cur
+    let pat = e.cur_pat
+    s.text(2, 3, if cur.page == 0 { "1/2" } else { "2/2" }, WHITE)
+    s.text(8, 3, "1   5   9   13", WHITE)
+    let len = e.pattern_len(pat)
+    let drums = if cur.page == 0 { e.pattern(pat) } else { e.pattern2(pat) }
+    for i in 0..11 {
+        let y = lane_row(i)
+        let quiet = muted(e, cur.page, i)
+        s.lane_label(e, cur.page, i)
+        if quiet { s.text(25, y, "MUTE", RED) }
+        for x in 0..16 {
+            let off: u64 = if x >= len { 200 } else if x & 4 == 0 { 192 } else { 194 }
+            let t: u64 = if i >= 8 {
+                if e.at(e.notes(pat, i - 8) + x) != 0 { 202 } else { off }
+            } else if (e.at(drums + x) >> i) & 1 == 0 {
+                off
+            } else if (e.at(drums + 16 + x) >> i) & 1 == 1 {
+                198
+            } else {
+                196
+            }
+            s.tile(8 + x, y, t)
+            s.tile(8 + x, y + 1, t + 1)
+        }
+        if i == cur.y && i >= 8 && !quiet {
+            s.text(25, y, note_name(e, e.at(e.notes(pat, i - 8) + cur.x), i == 8), WHITE)
+        }
+    }
+    let y = lane_row(cur.y) * 8
+    s.sprite(64 + cur.x * 8, y, 1, 1)
+    s.sprite(64 + cur.x * 8, y + 8, 2, 1)
+    if e.play != 0 && e.vis_pat == pat {
+        s.sprite(64 + e.vis_step * 8, 26, 4, 0)
+        s.sprite(64 + e.vis_step * 8, 158, 4, 0)
+    }
+    for i in 0..11 {
+        if e.leds[lane_id(cur.page, i)] > 0 { s.sprite(48, lane_row(i) * 8, 6, 0) }
+    }
+}
+
+priv fn fxchr(fx: u64) -> str {
+    match fx {
+        0 => "-"
+        1 => "A"
+        2 => "S"
+        3 => "V"
+        4 => "R"
+        5 => "P"
+        6 => "D"
+        7 => "N"
+        _ => "C"
+    }
+}
+
+priv fn fx_help(fx: u64) -> str {
+    match fx {
+        0 => "NO EFFECT"
+        1 => "A ARPEGGIO  XY=SEMITONES"
+        2 => "S SLIDE  XY=SPEED"
+        3 => "V VIBRATO  X=SPEED Y=DEPTH"
+        4 => "R RETRIGGER  XY=FRAMES"
+        5 => "P PROBABILITY  Y=0-F"
+        6 => "D DUTY  Y=0-3"
+        7 => "N RANDOM NOTE  Y=RANGE 0-7"
+        _ => "C CUT  XY=FRAMES"
+    }
+}
+
+/// Columna de cada campo dentro de su pista: nota, instrumento, efecto y parametro.
+priv fn trk_field(f: u64) -> u64 {
+    match f {
+        0 => 4
+        1 => 8
+        2 => 9
+        3 => 10
+        _ => 11
+    }
+}
+
+priv fn Screen.draw_trk(mut s: Screen, e: Engine, u: Ui) {
+    s.colors(AT_TRK)
+    s.text(1, 5, "   BASS     SYN1     SYN2", RED)
+    let pat = e.cur_pat
+    let bar: u64 = if e.play != 0 && e.vis_pat == pat { e.vis_step } else { 255 }
+    for st in 0..16 {
+        let y = 7 + st
+        let num = if st == bar { RED } else if st & 3 == 0 { WHITE } else { GRAY }
+        s.text(1, y, dec(st + 1, 2), num)
+        for v in 0..3 {
+            let x = 4 + v * 9
+            let a = e.notes(pat, v) + st
+            let n = e.at(a)
+            let inst = e.at(a + 16)
+            let par = e.at(a + 32)
+            let col = if e.mute_m & (1 << v) != 0 { GRAY } else if n == 0 { GRAY } else { WHITE }
+            let shown = if st == bar { RED } else { col }
+            s.text(x, y, note_name(e, n, v == 0), shown)
+            s.text(x + 4, y, hex1(inst), if shown == WHITE { RED } else { shown })
+            let fx = inst >> 4
+            s.text(x + 5, y, fxchr(fx), if fx != 0 { RED } else { shown })
+            s.text(x + 6, y, "${hex1(par >> 4)}${hex1(par)}", shown)
+        }
+    }
+    let t = u.trk_x / 5
+    let f = u.trk_x % 5
+    let a = e.notes(pat, t) + u.trk_y
+    if f < 2 {
+        s.text(2, 25, if f == 0 { "NOTE" } else { "INSTRUMENT 0-F" }, WHITE)
+    } else {
+        s.text(2, 25, fx_help(e.at(a + 16) >> 4), WHITE)
+    }
+    let x = (t * 9 + trk_field(f)) * 8
+    let y = u.trk_y * 8 + 57
+    let cells: u64 = if f == 0 { 3 } else { 1 }
+    for k in 0..cells { s.sprite(x + k * 8, y, 3, 1) }
+    for k in 0..3 {
+        if e.leds[8 + k] > 0 { s.sprite(24 + k * 72, 40, 6, 0) }
+    }
+    if bar != 255 { s.sprite(0, bar * 8 + 56, 5, 0) }
+}
+
+priv fn Screen.draw_rol(mut s: Screen, e: Engine, u: Ui) {
+    let trk = u.roll.trk
+    s.colors(AT_ROL + trk)
+    s.text(8, 3, "1   5   9   13", WHITE)
+    let pat = e.cur_pat
+    let len = e.pattern_len(pat)
+    let cells = e.notes(pat, trk)
+    for r in 0..20 {
+        if u.roll.top < r { break }
+        let note = u.roll.top - r
+        let y = 4 + r
+        let k = note % 12
+        let black = k == 1 || k == 3 || k == 6 || k == 8 || k == 10
+        let black_v: u64 = if black { 2 } else { 0 }
+        s.text(3, y, note_name(e, note + 2, trk == 0), if black { GRAY } else if k == 0 { RED } else { WHITE })
+        s.tile(7, y, 210 + black_v / 2)
+        let sounding: u64 = 0
+        for st in 0..16 {
+            let t: u64 = if st >= len {
+                218
+            } else {
+                let c = e.at(cells + st)
+                if c != 0 { sounding = c }
+                if c == note + 2 {
+                    216
+                } else if c == 0 && sounding == note + 2 {
+                    217
+                } else {
+                    212 + (((st & 4) >> 2) | black_v)
+                }
+            }
+            s.tile(8 + st, y, t)
+        }
+    }
+    for t in 0..3 {
+        s.text(26, 4 + t * 2, if t == trk { ">" } else { " " }, RED)
+        s.text(27, 4 + t * 2, lane_name(e, 8 + t), RED)
+    }
+    s.text(3, 24, "OFF", WHITE)
+    for st in 0..16 {
+        let off = e.at(cells + st) == 1
+        s.text(8 + st, 24, if off { "X" } else { "." }, if off { RED } else { GRAY })
+    }
+    let pit = u.roll.pit[trk]
+    s.text(2, 26, note_name(e, pit + 2, trk == 0), WHITE)
+    let here = cells + u.roll.step
+    let inst = if e.at(here) >= 2 { e.at(here + 16) } else { u.inst[trk] }
+    s.text(6, 26, "INST ${hex1(inst)}", WHITE)
+    if u.roll.top >= pit { s.sprite(64 + u.roll.step * 8, (u.roll.top - pit) * 8 + 32, 26, 1) }
+    if e.leds[8 + trk] > 0 { s.sprite(248, trk * 16 + 32, 6, 0) }
+    if e.play != 0 && e.vis_pat == pat {
+        s.sprite(64 + e.vis_step * 8, 26, 4, 0)
+        s.sprite(64 + e.vis_step * 8, 186, 4, 0)
+    }
+}
+
+priv fn syn_name(i: u64) -> str {
+    match i {
+        0 => "ATTACK"
+        1 => "DECAY"
+        2 => "SUST"
+        3 => "VOLUME"
+        4 => "DUTY"
+        5 => "SWEEP"
+        6 => "VIBRAT"
+        7 => "DETUNE"
+        8 => "PRESET"
+        9 => "NOISE"
+        10 => "COLOR"
+        11 | 15 => "LENGTH"
+        12 => "VOLUME"
+        13 => "TONE"
+        14 => "PITCH"
+        16 => "SAMPLE"
+        _ => "ACCENT"
+    }
+}
+
+priv fn inst_help(p: u64) -> str {
+    match p {
+        0 | 1 => "0=FAST  F=SLOW"
+        2 => "LEVEL AFTER DECAY"
+        3 => "INSTRUMENT VOLUME"
+        4 => "0=12% 1=25% 2=50% 3=75%"
+        5 => "DUTY CHANGE EVERY N FRAMES"
+        6 => "VIBRATO DEPTH"
+        _ => "FINE TUNE UP"
+    }
+}
+
+priv fn drum_help(p: u64) -> str {
+    match p {
+        0 => "NOISE SHAPE, 0=OFF"
+        1 => "NOISE: 0=DARK F=BRIGHT"
+        2 => "NOISE: 0=SHORT F=LONG"
+        3 => "NOISE VOLUME"
+        4 => "TONE SHAPE, 0=OFF"
+        5 => "0=LOW 8=NORMAL F=HIGH"
+        6 => "TONE: 0=SHORT F=LONG"
+        _ => "SMPL: ROWS 2, 3 AND 7"
+    }
+}
+
+/// En la columna SMPL solo se usan los dos samples y la afinacion.
+pub fn smp_row(par: u64) -> bool { par == 1 || par == 2 || par == 6 }
+
+priv fn Screen.draw_syn(mut s: Screen, e: Engine, u: Ui) {
+    s.colors(AT_SYN)
+    let page = u.syn_col / 8
+    let par = u.syn_par
+    s.text(1, 4, match page {
+        0 => "PAGE 1 OF 5: INSTRUMENTS 0-7"
+        1 => "PAGE 2 OF 5: INSTRUMENTS 8-F"
+        2 => "PAGE 3 OF 5: DRUMS"
+        _ => "PAGE 4 OF 5: MORE DRUMS"
+    }, WHITE)
+    s.text(1, 6, match page {
+        0 => "INST   0  1  2  3  4  5  6  7"
+        1 => "INST   8  9  A  B  C  D  E  F"
+        2 => "DRUM   KI SN HC HO CP TM PC SM"
+        _ => "DRUM   RM CB CH CL SH CR RD CV"
+    }, WHITE)
+    let drum = page >= 2
+    let lane = if drum { u.syn_col - 16 } else { 0 }
+    for p in 0..8 {
+        let y = 8 + p * 2
+        let label = if !drum { p } else if lane == 7 && (p == 1 || p == 2) { p + 15 } else { p + 8 }
+        s.text(1, y, syn_name(label), WHITE)
+        for i in 0..8 {
+            let x = 8 + i * 3
+            if !drum {
+                s.text(x, y, hex1(e.at(beats.data.S_INST_ADDR + (page * 8 + i) * 8 + p)), RED)
+                continue
+            }
+            let row = (page - 2) * 8 + i
+            let v = e.at(beats.data.S_DRUM_ADDR + row * 8 + p)
+            if p == 0 {
+                if row == 7 { s.text(x, y, "-", RED) } else { s.text(x, y, dec(v, 2), RED) }
+            } else if row == 7 && !smp_row(p) {
+                s.text(x, y, "-", RED)
+            } else {
+                s.text(x, y, hex1(v), RED)
+            }
+        }
+    }
+    if !drum {
+        s.text(2, 25, inst_help(par), WHITE)
+    } else {
+        let a = beats.data.S_DRUM_ADDR + lane * 8
+        if lane == 7 {
+            if !smp_row(par) {
+                s.text(2, 25, drum_help(7), WHITE)
+            } else if par == 6 {
+                s.text(2, 25, drum_help(5), WHITE)
+            } else {
+                s.text(2, 25, beats.nes.sample_name(e.at(a + par)), WHITE)
+            }
+        } else if par == 0 {
+            let k = e.at(a)
+            let name = beats.nes.preset_name(k)
+            s.text(2, 25, name, WHITE)
+            // * = cambiado a mano
+            let changed = false
+            for i in 1..8 {
+                if e.at(a + i) != u.presets[k * 8 + i].to_u64() { changed = true }
+            }
+            if changed { s.text(2 + name.len(), 25, "*", WHITE) }
+        } else {
+            s.text(2, 25, drum_help(par - 1), WHITE)
+        }
+    }
+    let x = (u.syn_col % 8 * 3 + 8) * 8
+    let y = par * 16 + 65
+    s.sprite(x, y, 3, 1)
+    if drum && par == 0 { s.sprite(x + 8, y, 3, 1) }
+}
+
+priv fn Screen.draw_mix(mut s: Screen, e: Engine, u: Ui) {
+    s.colors(AT_MIX)
     let page = u.cur.page
-    s.text(2, 3, if page == 0 { "1/2" } else { "2/2" }, WHITE)
+    if u.mix_mini {
+        s.draw_buses(e, u)
+        return
+    }
+    s.text(2, 3, if page == 0 { "1/3" } else { "2/3" }, WHITE)
     for i in 0..11 {
         let y = lane_row(i)
         let lane = lane_id(page, i)
@@ -85,12 +526,110 @@ pub fn Screen.draw_mix(mut s: Screen, e: Engine, u: Ui) {
             s.text(7, y, "-", GRAY)
             continue
         }
-        let v = 15 - e.at(mix_at(lane))
-        s.tile(7, y, e.at(beats.data.HEXD + v) - 32)
+        let v = 15 - std.num.min(e.at(mix_at(lane)), 15)
+        s.text(7, y, hex1(v), WHITE)
         for k in 0..16 { s.tile(10 + k, y + 1, if k == v { 209 } else { 208 }) }
     }
-    s.compose()
     s.sprite(6, lane_row(u.mix) * 8, 5, 1)
+}
+
+/// Cada fila de LIV: dos de patrones por linea, pistas y efectos.
+priv fn live_y(row: u64) -> u64 {
+    match row {
+        0 => 49
+        1 => 65
+        2 => 81
+        3 => 97
+        4 => 129
+        5 => 145
+        6 => 161
+        _ => 201
+    }
+}
+
+pub fn fx_name(i: u64) -> str {
+    match i {
+        0 => "DLY"
+        1 => "VERB"
+        2 => "FILT"
+        _ => "CRSH"
+    }
+}
+
+priv fn Screen.draw_effect(mut s: Screen, e: Engine, u: Ui) {
+    let fx = u.live_page - 1
+    let title = ["DELAY", "REVERB", "FILTER", "CRUSHER"][fx].clone()
+    s.text(1, 5, title, RED)
+    s.text(14, 5, if e.fx[fx] == 0 { "OFF" } else { "ON" }, if e.fx[fx] == 0 { GRAY } else { WHITE })
+    for row in 0..4 {
+        let y = 8 + row * 3
+        let i = fx * 3 + (if row == 0 { 0 } else { row - 1 })
+        let (name, value, low, high, v) = if row == 0 {
+            ("LEVEL", "${e.fx[fx]}", 0u64, 4u64, e.fx[fx])
+        } else {
+            (fx_label(i), fx_value(i, e.fxp[i]), fx_min(i), fx_max(i), e.fxp[i])
+        }
+        s.text(1, y, name, if u.fx_row == row { RED } else { WHITE })
+        s.text(13, y + 1, value, WHITE)
+        for k in 0..high - low + 1 { s.tile(13 + k, y, if k <= v - low { 206 } else { 205 }) }
+        if u.fx_row == row { s.sprite(0, y * 8, 5, 1) }
+    }
+    s.text(1, 21, "X:REPEAT WHILE HELD", GRAY)
+    s.text(1, 23, "THE CHANGES SOUND AT ONCE", GRAY)
+}
+
+priv fn Screen.draw_liv(mut s: Screen, e: Engine, u: Ui) {
+    // una pestana para los pads y una para cada efecto
+    let names = ["PADS", "DELAY", "VERB", "FILTER", "CRUSH"]
+    let at = [1u64, 6, 12, 17, 24]
+    for i in 0..5 { s.text(at[i], 3, names[i].clone(), if u.live_page == i { RED } else { WHITE }) }
+    if u.live_page != 0 {
+        s.draw_effect(e, u)
+        return
+    }
+    s.colors(AT_LIV)
+    s.text(1, 4, "PATTERNS", WHITE)
+    let playing: u64 = if e.play != 0 { e.vis_pat } else { 255 }
+    for p in 0..32 {
+        let used = e.pat_used(p)
+        s.text(5 + p % 8 * 3, 6 + p / 8 * 2, pat_name(p), if p == playing { RED } else if used { WHITE } else { GRAY })
+    }
+    s.text(1, 14, "TRACKS", WHITE)
+    let names = ["KI", "SN", "HC", "HO", "CP", "TM", "PC", "SM", "RM", "CB", "CH", "CL", "SH", "CR", "RD", "CV", "BA", "S1", "S2"]
+    for i in 0..19 {
+        let y = 16 + i / 8 * 2
+        let mask = if i < 8 { e.mute_d >> i } else if i < 16 { e.mute_x >> (i - 8) } else { e.mute_m >> (i - 16) }
+        s.text(5 + i % 8 * 3, y, names[i].clone(), if mask & 1 == 1 { GRAY } else { RED })
+    }
+    // efectos en vivo: propios de la PC
+    for i in 0..4 {
+        let v = e.fx[i]
+        s.text(1 + i * 7, 25, "${fx_name(i)} ${num(v)}", if v != 0 { RED } else { WHITE })
+    }
+    s.text(1, 23, "REPEAT", WHITE)
+    for k in 0..4 {
+        let len: u64 = 1 << k
+        s.text(11 + k * 3, 23, num(len), if k == u.live_len { RED } else { WHITE })
+    }
+    let cx = (u.live_x * 3 + 5) * 8
+    let cy = live_y(u.live_y)
+    if u.live_y == 7 {
+        for k in 0..6 { s.sprite((1 + u.live_x * 7) * 8 + k * 8, cy, 3, 1) }
+    } else {
+        s.sprite(cx, cy, 3, 1)
+        s.sprite(cx + 8, cy, 3, 1)
+    }
+    // flecha en el patron elegido: titila hasta que entra
+    if e.play == 0 || e.vis_pat == e.cur_pat || e.frame & 8 == 0 {
+        s.sprite((e.cur_pat % 8 * 3 + 5) * 8 - 8, live_y(e.cur_pat / 8), 5, 1)
+    }
+    if e.rp_req != 0 { s.sprite(u.live_len * 24 + 80, 184, 6, 0) }
+    for i in 0..19 {
+        if e.leds[i] > 0 {
+            let (row, col) = if i < 8 { (4u64, i) } else if i < 11 { (6u64, i - 8) } else { (5u64, i - 11) }
+            s.sprite((col * 3 + 5) * 8 - 8, live_y(row), 6, 0)
+        }
+    }
 }
 
 /// Lo que se edita arriba en SNG: tempo, swing, largo y pasos del patron.
@@ -103,7 +642,7 @@ pub fn song_param(e: Engine, i: u64) -> u64 {
     }
 }
 
-pub fn Screen.draw_song(mut s: Screen, e: Engine, u: Ui) {
+priv fn Screen.draw_song(mut s: Screen, e: Engine, u: Ui) {
     for i in 0..4 {
         let name = match i {
             0 => "BPM"
@@ -112,13 +651,13 @@ pub fn Screen.draw_song(mut s: Screen, e: Engine, u: Ui) {
             _ => "STEPS"
         }
         s.text(1, 4 + i, name, WHITE)
-        s.text(8, 4 + i, dec3(e.at(song_param(e, i))), RED)
+        s.text(8, 4 + i, dec(e.at(song_param(e, i)), 3), RED)
     }
     s.text(12, 4, "60 HZ", WHITE)
     s.text(12, 7, "IN PAT ${pat_name(e.cur_pat)}", WHITE)
     let len = e.at(S_LEN)
     for r in 0..16 {
-        s.text(1, 9 + r, dec3(r * 8 + 1), if r * 8 < len { WHITE } else { GRAY })
+        s.text(1, 9 + r, dec(r * 8 + 1, 3), if r * 8 < len { WHITE } else { GRAY })
         for c in 0..8 {
             let p = r * 8 + c
             if p < len {
@@ -128,7 +667,11 @@ pub fn Screen.draw_song(mut s: Screen, e: Engine, u: Ui) {
             }
         }
     }
-    s.compose()
+    if u.song_y < 4 {
+        for k in 0..3 { s.sprite(64 + k * 8, u.song_y * 8 + 33, 3, 1) }
+    } else {
+        for k in 0..2 { s.sprite((u.song_x * 3 + 5 + k) * 8, u.song_y * 8 + 41, 3, 1) }
+    }
     // la marca verde de lo que suena va debajo del cursor
     if e.play == 2 {
         let x = (e.vis_pos % 8 * 3 + 5) * 8
@@ -136,30 +679,55 @@ pub fn Screen.draw_song(mut s: Screen, e: Engine, u: Ui) {
         s.sprite(x, y, 3, 0)
         s.sprite(x + 8, y, 3, 0)
     }
-    if u.song_y < 4 {
-        for k in 0..3 { s.sprite(64 + k * 8, u.song_y * 8 + 33, 3, 1) }
-    } else {
-        for k in 0..2 { s.sprite((u.song_x * 3 + 5 + k) * 8, u.song_y * 8 + 41, 3, 1) }
-    }
 }
 
-pub fn Screen.draw_demo(mut s: Screen, u: Ui) {
+priv fn Screen.draw_demo(mut s: Screen, u: Ui) {
     let page = u.demo / 8
-    s.text(1, 4, "PAGE ${page + 1} OF ${(beats.demos.COUNT + 7) / 8}  L/R: CHANGE", WHITE)
+    s.text(1, 4, "PAGE ${page + 1} OF ${(demo_count() + 7) / 8}  L/R: CHANGE", WHITE)
     for i in 0..8 {
-        if page * 8 + i < beats.demos.COUNT { s.text(3, 5 + i, beats.demos.title(page * 8 + i), WHITE) }
+        if page * 8 + i < demo_count() { s.text(3, 5 + i, demo_title(page * 8 + i), WHITE) }
     }
     s.text(1, 16, match u.confirm {
         0 => "THE SONG IN MEMORY IS REPLACED"
-        1 => "SURE? PRESS Z OR CLICK AGAIN"
+        1 => "SURE? PRESS Z AGAIN"
         _ => "LOADED! PRESS ENTER TO PLAY"
     }, RED)
-    let info: Vec<str> = [
-        "SPACE         PLAY PATTERN", "ENTER         PLAY SONG", "Q W  F1-F9    CHANGE TAB"
-        "PGUP PGDN     CHANGE PATTERN", "M             MUTE TRACK", "TAB           DRUM PAGE", "+ -           TEMPO"
-        "CLOSING LOSES YOUR CHANGES"
+    let info = [
+        "SPACE     PLAY PATTERN", "ENTER     PLAY SONG", "Q W       CHANGE TAB"
+        "PGUP PGDN CHANGE PATTERN", "M         MUTE TRACK", "CTRL C    COPY PATTERN"
+        "CTRL V    PASTE PATTERN", "SAVED AUTOMATICALLY"
     ]
-    for i in 0..8 { s.text(1, 18 + i, info[i], WHITE) }
-    s.compose()
+    for i in 0..8 { s.text(1, 18 + i, info[i].clone(), WHITE) }
     s.sprite(12, u.demo % 8 * 8 + 40, 5, 1)
+}
+
+
+/// Las demos: primero las de la consola y despues las de Bottle Beats mini.
+pub fn demo_count() -> u64 { beats.demos.COUNT * 2 - 1 + beats.minidemos.COUNT }
+
+priv fn demo_title(i: u64) -> str {
+    let nes = beats.demos.COUNT
+    let mini = beats.minidemos.COUNT
+    if i < nes { return beats.demos.title(i) }
+    if i < nes + mini { return beats.minidemos.title(i - nes) }
+    let t = beats.demos.title(i - nes - mini)
+    "${t[0..18]}REMIX"
+}
+
+/// MIX 3/3: las secciones de Bottle Beats mini, el chip y la salida master.
+priv fn Screen.draw_buses(mut s: Screen, e: Engine, u: Ui) {
+    s.text(2, 3, "3/3", WHITE)
+    s.text(8, 3, "BB MINI AND MASTER", RED)
+    let names = ["SQ1", "SQ2", "TRACKER", "SYNTH 1", "SYNTH 2", "NES CHIP", "MASTER"]
+    for i in 0..7 {
+        let y = 5 + i * 3
+        let v = e.bus_level(i)
+        s.text(1, y, names[i].clone(), if i == 6 { RED } else { WHITE })
+        if i < 6 && e.lmute & (1 << i) != 0 { s.text(26, y, "MUTE", RED) }
+        s.text(6, y + 1, "$v", WHITE)
+        for k in 0..21 { s.tile(10 + k, y + 1, if k == v / 5 { 209 } else { 208 }) }
+    }
+    // vumetro de la salida
+    for k in 0..20 { s.tile(10 + k, 23, if k < e.peak && e.play != 0 { 206 } else { 205 }) }
+    s.sprite(0, (6 + u.bus * 3) * 8, 5, 1)
 }

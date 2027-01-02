@@ -1,0 +1,326 @@
+/// Los arboles de Bottle Racer, dibujados punto a punto: varias clases, segun el paisaje de la etapa.
+namespace beats
+
+const PINE: u64 = 0
+const OAK: u64 = 1
+const PALM: u64 = 2
+const CACTUS: u64 = 3
+const BUSH: u64 = 4
+const SNOW_PINE: u64 = 5
+const BARE: u64 = 6
+
+/// Paisajes: 0 dia, 1 nieve, 2 atardecer, 3 noche, 4 ciudad de dia, 5 ciudad de noche.
+pub fn dark(theme: u64) -> bool { theme == 3 || theme == 5 }
+
+/// Unidades de pista entre arboles: cada etapa tiene mas.
+pub fn tree_spacing(stage: u64) -> f64 { [4.0f64, 2.8, 2.2, 1.6, 1.2][std.num.min(stage - 1, 4)] }
+
+/// Numero fijo para el lugar `k`: el mismo arbol en todos los cuadros.
+@overflow(wrap)
+pub fn tree_hash(k: u64) -> u64 {
+    let x = k * 0x9E3779B97F4A7C15
+    let y = (x ^ (x >> 29)) * 0xBF58476D1CE4E5B9
+    y ^ (y >> 31)
+}
+
+pub fn tree_kind(theme: u64, h: u64) -> u64 {
+    let pick = h & 3
+    match theme {
+        0 => [PINE, OAK, OAK, BUSH][pick]
+        1 => [SNOW_PINE, SNOW_PINE, BARE, SNOW_PINE][pick]
+        2 => [PALM, PALM, CACTUS, BUSH][pick]
+        _ => [PINE, PINE, OAK, PINE][pick]
+    }
+}
+
+/// Renglon de un dibujo, recortado a la pantalla.
+pub fn Screen.band(mut s: Screen, x: i64, y: i64, w: i64, color: u8) {
+    if y < 0 || y >= H.to_i64() { return }
+    let from = std.num.max(x, 0)
+    let to = std.num.min(x + std.num.max(w, 1), W.to_i64())
+    if to <= from { return }
+    let row = y.to_u64() * W
+    for c in from.to_u64()..to.to_u64() { s.px[row + c] = color }
+}
+
+/// Un arbol parado en (x, base), de `tall` puntos.
+pub fn Screen.tree(mut s: Screen, kind: u64, x: i64, base: i64, tall: i64, night: bool) {
+    if tall < 3 { return }
+    // de noche el pasto es oscuro: las copas van mas claras, y al reves de dia
+    let dense: u8 = if night { 0x1A } else { 0x09 }
+    let shade: u8 = if night { 0x0A } else { 0x0F }
+    let t = tall.to_f64()
+    let thick = std.num.max(tall / 12, 1)
+    match kind {
+        PINE | SNOW_PINE => {
+            let snow = kind == SNOW_PINE
+            let trunk = std.num.max(tall / 6, 1)
+            for dy in 0..trunk.to_u64() { s.band(x - thick / 2, base - dy.to_i64(), thick, 0x07) }
+            let crown = tall - trunk
+            for row in 0..crown.to_u64() {
+                // tres pisos de ramas
+                let f = row.to_f64() / crown.to_f64()
+                let tier = f * 3.0 - std.f64.floor(f * 3.0)
+                let half = std.f64.round(t * 0.30 * (f * 0.7 + tier * 0.3)).to_i64()
+                let y = base - tall + row.to_i64()
+                if snow && tier < 0.4 {
+                    s.band(x - half, y, half * 2 + 1, 0x30)
+                } else {
+                    s.band(x - half, y, half + 1, if snow { 0x0B } else { dense })
+                    s.band(x + 1, y, half, if snow { 0x0C } else { shade })
+                }
+            }
+        }
+        OAK => {
+            let trunk = tall * 2 / 5
+            for dy in 0..trunk.to_u64() { s.band(x - thick, base - dy.to_i64(), thick * 2, 0x07) }
+            let ry = t * 0.34
+            let mid = base - tall + std.f64.round(ry).to_i64()
+            let n = std.f64.round(ry).to_i64()
+            for row in 0..(n * 2 + 1).to_u64() {
+                let d = (row.to_i64() - n).to_f64() / std.f64.max(ry, 1.0)
+                let half = std.f64.round(t * 0.32 * std.f64.pow(std.f64.max(1.0 - d * d, 0.0), 0.5)).to_i64()
+                let y = mid - n + row.to_i64()
+                s.band(x - half, y, half * 2 + 1, dense)
+                if d > 0.25 { s.band(x - half / 3, y, half + half / 3, shade) }
+                if d < -0.35 { s.band(x - half / 2, y, half / 2, 0x2A) }
+            }
+        }
+        PALM => {
+            let top = base - tall * 4 / 5
+            let crown = x
+            for dy in 0..(tall * 4 / 5).to_u64() {
+                let f = dy.to_f64() / (t * 0.8)
+                let lean = std.f64.round(f * f * t * 0.14).to_i64()
+                crown = x + lean
+                s.band(crown - thick / 2, base - dy.to_i64(), thick, if dy % 6 < 2 { 0x0F } else { 0x07 })
+            }
+            // cinco hojas que caen
+            let reach = tall * 2 / 5
+            for i in 0..(reach * 2 + 1).to_u64() {
+                let d = i.to_i64() - reach
+                let f = d.to_f64() / std.f64.max(reach.to_f64(), 1.0)
+                let fall = std.f64.round(f * f * t * 0.22).to_i64()
+                for k in 0..thick.to_u64() + 1 {
+                    s.band(crown + d, top + fall - std.f64.round(t * 0.06).to_i64() + k.to_i64(), 1, 0x1A)
+                    s.band(crown + d * 3 / 5, top - std.f64.round((1.0 - f * f) * t * 0.14).to_i64() + k.to_i64(), 1, 0x2A)
+                }
+            }
+        }
+        CACTUS => {
+            let w = std.num.max(tall / 6, 1)
+            for dy in 0..tall.to_u64() { s.band(x - w / 2, base - dy.to_i64(), w, 0x1A) }
+            let arm = tall / 3
+            for d in 0..arm.to_u64() {
+                s.band(x - arm, base - tall / 2 - d.to_i64(), w * 2 / 3, 0x1A)
+                s.band(x + arm - w / 2, base - tall * 2 / 5 - d.to_i64(), w * 2 / 3, 0x0A)
+            }
+            for d in 0..thick.to_u64() + 1 {
+                s.band(x - arm, base - tall / 2 + d.to_i64(), arm, 0x1A)
+                s.band(x, base - tall * 2 / 5 + d.to_i64(), arm, 0x0A)
+            }
+        }
+        BUSH => {
+            for row in 0..tall.to_u64() {
+                let d = 1.0 - row.to_f64() / t
+                let half = std.f64.round(t * 0.9 * std.f64.pow(std.f64.max(1.0 - d * d, 0.0), 0.5)).to_i64()
+                s.band(x - half, base - tall + row.to_i64(), half * 2 + 1, if row.to_f64() < t * 0.4 { 0x2A } else { 0x1A })
+            }
+        }
+        _ => {
+            // arbol pelado, con nieve en las ramas
+            for dy in 0..tall.to_u64() { s.band(x - thick / 2, base - dy.to_i64(), thick, 0x07) }
+            let reach = tall / 3
+            for d in 0..reach.to_u64() {
+                let k = d.to_i64()
+                s.band(x - k, base - tall / 2 - k, thick, 0x07)
+                s.band(x + k, base - tall * 3 / 5 - k, thick, 0x07)
+                s.band(x - k, base - tall / 2 - k - 1, thick, 0x30)
+                s.band(x + k, base - tall * 3 / 5 - k - 1, thick, 0x30)
+            }
+        }
+    }
+}
+
+/// Un edificio apoyado en `base`, desde `x`, con sus ventanas. De noche algunas quedan encendidas.
+pub fn Screen.building(mut s: Screen, x: i64, base: i64, wide: i64, tall: i64, h: u64, night: bool, flash: u8) {
+    if tall < 3 || wide < 2 { return }
+    let wall: u8 = if night { [0x0Cu8, 0x01, 0x04, 0x0C][h & 3] } else { [0x00u8, 0x17, 0x11, 0x10][h & 3] }
+    let cell = std.num.max(wide / 5, 3)
+    let floor = std.num.max(tall / 9, 3)
+    for row in 0..tall.to_u64() {
+        let y = base - tall + row.to_i64()
+        s.band(x, y, wide, wall)
+        s.band(x + wide - std.num.max(wide / 8, 1), y, std.num.max(wide / 8, 1), 0x0F)
+        let r = row.to_i64()
+        if floor < 4 || r % floor < floor / 3 || r % floor >= floor * 3 / 4 || r + floor > tall { continue }
+        for c in 0..4 {
+            let lit = (tree_hash(h % 100000 + (row / floor.to_u64()) * 7 + c) & 3) == 0
+            let some = (tree_hash(h % 100000 + (row / floor.to_u64()) * 7 + c) & 12) != 0
+            let glass: u8 = if !night { 0x31 } else if flash != 0 && some { flash } else if lit { 0x28 } else { 0x0F }
+            s.band(x + cell / 2 + c.to_i64() * cell, y, cell / 2, glass)
+        }
+    }
+}
+
+/// Un farol de la calle; `toward` es hacia donde cae la luz (1 o -1).
+pub fn Screen.lamp(mut s: Screen, x: i64, base: i64, tall: i64, toward: i64, night: bool) {
+    if tall < 6 { return }
+    let thick = std.num.max(tall / 24, 1)
+    for dy in 0..tall.to_u64() { s.band(x, base - dy.to_i64(), thick, 0x00) }
+    let arm = tall / 6
+    let head = x + toward * arm
+    for k in 0..thick.to_u64() { s.band(std.num.min(x, head), base - tall + k.to_i64(), arm + thick, 0x00) }
+    let size = std.num.max(tall / 12, 1)
+    for k in 0..size.to_u64() { s.band(head - size, base - tall + thick + k.to_i64(), size * 2, if night { 0x28 } else { 0x10 }) }
+}
+
+/// Luz redonda: la de un faro o la de una cola.
+pub fn Screen.glow(mut s: Screen, x: i64, y: i64, size: i64, core: u8, halo: u8) {
+    let r = std.num.max(size, 1)
+    for k in 0..(r * 2).to_u64() {
+        let dy = y - r + k.to_i64()
+        let inner = k.to_i64() >= r / 2 && k.to_i64() < r * 3 / 2
+        s.band(x - r, dy, r * 2, halo)
+        if inner { s.band(x - r / 2, dy, std.num.max(r, 1), core) }
+    }
+}
+
+/// La silueta de la ciudad sobre el horizonte; `turn` la corre en las curvas.
+pub fn Screen.skyline(mut s: Screen, turn: u64, night: bool, beat: Vec<u64>) {
+    for i in 0..18 {
+        let h = tree_hash(i + 900)
+        let x = ((i * 16 + 288 - turn % 256) % 288).to_i64() - 24
+        let tall = (18 + (h % 46)).to_i64()
+        s.building(x, 128, (13 + (h >> 8) % 12).to_i64(), tall, h >> 16, night, flash_of(beat, i))
+    }
+}
+
+// --- fondos ---------------------------------------------------
+
+/// Cielo en franjas, de arriba hacia el horizonte.
+priv fn Screen.bands(mut s: Screen, colors: Vec<u8>) {
+    let n = colors.len()
+    for y in 0..128 {
+        // el borde entre franjas se mezcla en damero
+        let at = y * n / 128
+        let edge = at + 1 < n && (y + 5) * n / 128 != at
+        let row = y * W
+        for x in 0..W { s.px[row + x] = if edge && (x + y) & 1 == 0 { colors[at + 1] } else { colors[at] } }
+    }
+}
+
+/// Disco con el centro en (x, y); `cut` deja rayas en la mitad de abajo.
+priv fn Screen.disc(mut s: Screen, x: i64, y: i64, r: i64, color: u8, cut: bool) {
+    for k in 0..(r * 2 + 1).to_u64() {
+        let d = k.to_i64() - r
+        if cut && d > 0 && d % 5 >= 3 { continue }
+        let half = std.f64.round(std.f64.pow(std.f64.max((r * r - d * d).to_f64(), 0.0), 0.5)).to_i64()
+        if y + d < 128 { s.band(x - half, y + d, half * 2 + 1, color) }
+    }
+}
+
+/// Una vuelta de horizonte: `x` corrido por las curvas, entre -32 y 288.
+priv fn pan(x: u64, turn: u64) -> i64 { ((x + 320 - turn % 320) % 320).to_i64() - 32 }
+
+/// Cerros redondos.
+priv fn Screen.hills(mut s: Screen, turn: u64, step: u64, high: u64, color: u8, seed: u64) {
+    for i in 0..320 / step {
+        let h = tree_hash(seed + i)
+        let x = pan(i * step, turn)
+        let tall = (high / 2 + h % (high / 2)).to_i64()
+        let wide = (step + (h >> 8) % step).to_i64()
+        for k in 0..tall.to_u64() {
+            let f = k.to_f64() / tall.to_f64()
+            let half = std.f64.round(wide.to_f64() * std.f64.pow(std.f64.max(1.0 - (1.0 - f) * (1.0 - f), 0.0), 0.5)).to_i64()
+            s.band(x - half, 128 - tall + k.to_i64(), half * 2, color)
+        }
+    }
+}
+
+/// Mar desde `top` hasta el horizonte, con brillos que se mueven.
+priv fn Screen.sea(mut s: Screen, top: u64, water: u8, shine: u8, frame: u64) {
+    for y in top..128 {
+        s.band(0, y.to_i64(), 256, water)
+        if y % 3 != 0 { continue }
+        for i in 0..6 {
+            let h = tree_hash(y * 11 + i)
+            let x = (h % 256 + frame / (3 + i % 3)) % 256
+            s.band(x.to_i64(), y.to_i64(), (2 + (h >> 8) % 6).to_i64(), shine)
+        }
+    }
+}
+
+/// El fondo de la etapa, segun la pista. La nieve usa las montanas de la consola.
+pub fn Screen.backdrop(mut s: Screen, land: u64, theme: u64, turn: u64, frame: u64) {
+    if theme >= 4 || theme == 1 { return }
+    if theme == 3 {
+        // estrellas y luna sobre las montanas de la consola
+        for i in 0..60 {
+            let h = tree_hash(i + 77)
+            let x = pan(h % 320, turn / 4)
+            let y = ((h >> 12) % 84).to_i64()
+            if (frame / 16 + i) % 9 != 0 { s.band(x, y, 1, if i % 4 == 0 { 0x38 } else { 0x30 }) }
+        }
+        let moon = pan(230, turn / 3)
+        s.disc(moon, 46, 11, 0x38, false)
+        s.disc(moon - 5, 43, 9, 0x02, false)
+        return
+    }
+    if theme == 2 {
+        s.bands([0x04u8, 0x14, 0x15, 0x16, 0x26, 0x27, 0x28])
+        s.disc(pan(160, turn / 2), 112, 30, 0x38, true)
+        if land == 0 {
+            s.sea(112, 0x04, 0x27, frame)
+        } else {
+            s.hills(turn, 40, 26, 0x06, 300)
+        }
+        return
+    }
+    if land == 0 {
+        // playa: mar, una isla con su palmera y un velero
+        s.bands([0x11u8, 0x21, 0x21, 0x31, 0x31])
+        s.disc(pan(60, turn / 4), 34, 10, 0x38, false)
+        for i in 0..4 {
+            let h = tree_hash(i + 40)
+            let x = pan(i * 80 + h % 30, turn / 2)
+            let y = (18 + (h >> 8) % 44).to_i64()
+            s.band(x, y, 26, 0x30)
+            s.band(x + 5, y - 3, 14, 0x30)
+        }
+        s.sea(108, 0x11, 0x31, frame)
+        let isle = pan(200, turn)
+        for i in 0..6 { let k = i.to_i64()
+            s.band(isle - 14 - k, 106 + k, 30 + k * 2, 0x37) }
+        s.tree(2, isle, 108, 30, false)
+        let boat = pan(96, turn)
+        for i in 0..10 { let k = i.to_i64()
+            s.band(boat, 100 + k, 1 + k, 0x30) }
+        s.band(boat - 5, 111, 18, 0x06)
+    } else if land == 2 {
+        // canon: mesetas rojas bajo el sol
+        s.bands([0x12u8, 0x22, 0x32, 0x37])
+        s.disc(pan(64, turn / 4), 40, 9, 0x38, false)
+        for i in 0..6 {
+            let h = tree_hash(i + 500)
+            let x = pan(i * 54, turn)
+            let tall = (24 + h % 40).to_i64()
+            let wide = (20 + (h >> 8) % 26).to_i64()
+            for k in 0..tall.to_u64() {
+                let spread = if k < 4 { 0i64 } else { (k.to_i64() - 4) / 4 }
+                s.band(x - spread, 128 - tall + k.to_i64(), wide + spread * 2, if k % 11 < 3 { 0x06 } else { 0x16 })
+            }
+        }
+    } else {
+        // cerros verdes, dos filas
+        s.bands([0x12u8, 0x21, 0x31])
+        s.hills(turn / 2, 64, 56, 0x1C, 100)
+        s.hills(turn, 40, 30, 0x0A, 200)
+    }
+}
+
+/// El color con el que se enciende lo que sigue al instrumento `i` (bombo, caja, hats o percusion);
+/// 0 si no esta sonando.
+pub fn flash_of(beat: Vec<u64>, i: u64) -> u8 {
+    if beat[i % 4] > 2 { [0x28u8, 0x30, 0x2C, 0x24][i % 4] } else { 0 }
+}

@@ -32,8 +32,10 @@ jobs:
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item beats.exe dist/BottleBeats.exe
-          Compress-Archive dist/BottleBeats.exe, LICENSE, README.md dist/BottleBeats-8blood-bits-windows-x86_64.zip
-          Remove-Item dist/BottleBeats.exe
+          New-Item -ItemType Directory dist/assets | Out-Null
+          Copy-Item assets/mini.bin dist/assets/
+          Compress-Archive dist/BottleBeats.exe, dist/assets, LICENSE, README.md dist/BottleBeats-8blood-bits-windows-x86_64.zip
+          Remove-Item -Recurse dist/BottleBeats.exe, dist/assets
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: dist/* }
   linux:
@@ -72,7 +74,7 @@ jobs:
           # el AppImage tiene que andar con su propia copia de wgpu
           sudo rm /usr/local/lib/libwgpu_native.so && sudo ldconfig
           printf 'pcm.!default pulse\nctl.!default pulse\n' > ~/.asoundrc
-          timeout 90 bash tests/window_linux.sh "$PWD/dist/BottleBeats-8blood-bits-${{ matrix.arch }}.AppImage" window.png
+          timeout 90 bash tests/window_linux.sh "$PWD/dist/BottleBeats-8-Bit-Chiptune-Studio-${{ matrix.arch }}.AppImage" window.png
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: "linux-${{ matrix.arch }}", path: dist/* }

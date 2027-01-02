@@ -13,15 +13,17 @@ sleep 1
 trap 'kill $app $xvfb 2>/dev/null || true; pulseaudio --kill || true' EXIT
 for _ in $(seq 40); do win=$(xdotool search --name "Bottle Beats" 2>/dev/null | head -1) && [ -n "$win" ] && break; sleep 0.5; done
 [ -n "$win" ] || { echo "no abrio la ventana"; exit 1; }
-sleep 3
+sleep 1
 xdotool windowfocus "$win" || true
+xdotool key z                        # saltea el splash
+sleep 3
 import -window "$win" "$2"          # parada, para comparar con la NES
 xdotool key space
 sleep 1
 timeout 4 parec -d beats.monitor --format=s16le --rate=48000 --channels=1 > /tmp/beats.raw || true
-# clic en la pestana DEM de la barra
+# clic en la pestana DEM de la columna izquierda
 eval "$(xdotool getwindowgeometry --shell "$win" | grep -E '^(WIDTH|HEIGHT)=')"
-read -r cx cy < <(python3 -c "k=min($WIDTH/256,$HEIGHT/240); print(int(($WIDTH-256*k)/2+236*k), int(($HEIGHT-240*k)/2+20*k))")
+read -r cx cy < <(python3 -c "k=min($WIDTH/304,$HEIGHT/240); print(int(($WIDTH-304*k)/2+22*k), int(($HEIGHT-240*k)/2+102*k))")
 xdotool mousemove --window "$win" "$cx" "$cy" click 1
 sleep 1
 import -window "$win" "${2%.png}_dem.png"
@@ -36,9 +38,12 @@ peak = max(map(abs, a)) / 32768 if a else 0
 def bad(shot, ref, rows):
     """Pixeles de la ventana distintos de la captura de la NES, en esas filas de mosaicos."""
     im, ref = Image.open(shot).convert("RGB"), Image.open(ref).convert("RGB")
-    k = min(im.width / 256, im.height / 240)
-    x0, y0, n = (im.width - 256 * k) / 2, (im.height - 240 * k) / 2, 0
+    k = min(im.width / 304, im.height / 240)
+    # la pantalla de la NES va despues de la columna de pestanas (48 puntos)
+    x0, y0, n = (im.width - 304 * k) / 2 + 48 * k, (im.height - 240 * k) / 2, 0
     for y in range(rows * 8):
+        if 16 <= y < 24:
+            continue                  # la barra de pestanas de la NES: aqui va a la izquierda
         for x in range(256):
             p, q = im.getpixel((int(x0 + (x + .5) * k), int(y0 + (y + .5) * k))), ref.getpixel((x, y))
             n += max(abs(m - n) for m, n in zip(p, q)) > 48

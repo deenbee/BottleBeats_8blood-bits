@@ -1,0 +1,416 @@
+/// Proyectos: la parte de Bottle Beats mini dentro de un .btblood, y la lectura de un .btb (o su .json)
+/// hecho con el programa de Python.
+namespace beats
+
+priv fn hex_line(name: str, v: Vec<u8>) -> str { "\n$name ${std.enc.hex_str(v)}" }
+
+/// Las lineas que agregan lo del mini a un guardado.
+pub fn Mini.to_text(m: Mini) -> str {
+    let out = ""
+    out.push(hex_line("mini", m.data))
+    out.push(hex_line("mods", m.mods))
+    out.push(hex_line("env", m.env))
+    out.push("\nbank ${m.bank}\npar")
+    for v in m.par { out.push(" $v") }
+    out.push("\nchp")
+    for v in m.chp { out.push(" $v") }
+    out.push(hex_line("rnd", m.rnd))
+    for c in 0..NCH {
+        if m.own_name[c] != "" { out.push("\nown $c ${m.own_name[c]}") }
+        if m.dsyn[c * 8] != 0 {
+            out.push("\ndsyn $c")
+            for i in 0..8 { out.push(" ${m.dsyn[c * 8 + i]}") }
+        }
+    }
+    out.push("\n")
+    out
+}
+
+priv fn unhex(h: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    try { let _ = v.push_hex_decoded(h)? } catch {
+        std.Malformed { .. } => {}
+    }
+    v
+}
+
+priv fn number(t: str) -> u64 {
+    try { std.num.parse_u64(t)? } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+/// Repone una de esas lineas; las otras se ignoran.
+pub fn Mini.from_line(mut m: Mini, words: Vec<str>) {
+    if words.len() < 2 { return }
+    let key = words[0].clone()
+    if key == "mini" {
+        let v = unhex(words[1].clone())
+        if v.len() == m.data.len() { m.data = move v }
+    } else if key == "mods" {
+        let v = unhex(words[1].clone())
+        if v.len() == NPARAM {
+            for i in 0..NPARAM { m.mods[i] = v[i] % NSOURCE.to_u8() }
+        }
+    } else if key == "env" {
+        let v = unhex(words[1].clone())
+        if v.len() == m.env.len() { m.env = move v }
+    } else if key == "bank" {
+        m.bank = number(words[1].clone()) % NBANKS
+    } else if key == "rnd" {
+        let v = unhex(words[1].clone())
+        if v.len() == m.rnd.len() { m.rnd = move v }
+    } else if key == "chp" && words.len() == NCH * NCHP + 1 {
+        for i in 0..NCH * NCHP {
+            let (lo, hi, _def, _big) = chdef(i % NCHP)
+            m.chp[i] = std.num.clamp(number(words[i + 1].clone()), lo, hi)
+        }
+    } else if key == "own" && words.len() >= 3 && number(words[1].clone()) < NCH {
+        let name = words[2].clone()
+        for i in 3..words.len() { name.push(" ${words[i]}") }
+        m.choose_file(number(words[1].clone()), name.trim().clone())
+    } else if key == "dsyn" && words.len() == 10 && number(words[1].clone()) < NCH {
+        let c = number(words[1].clone())
+        m.clear_own(c)
+        for i in 0..8 { m.dsyn[c * 8 + i] = number(words[i + 2].clone()) }
+        m.waiting = true
+    } else if key == "par" && words.len() == NPARAM + 1 {
+        for i in 0..NPARAM {
+            let def = pdef(i)
+            m.par[i] = std.num.clamp(number(words[i + 1].clone()), def.lo, def.hi)
+        }
+    }
+}
+
+// --- .btb -----------------------------------------------------
+
+/// Todos los numeros de un valor JSON, en orden (verdadero = 1, falso = 0, texto = 0).
+priv fn flatten(c: std.json.Cursor, mut out: Vec<f64>) fails { std.json.Bad } {
+    let raw = c.raw()?
+    if raw.len() == 0 { return }
+    let first = raw[0]
+    if first == 0x5B {
+        let list = c
+        loop {
+            match list.next_elem()? {
+                .Some(x) => flatten(x, mut out)?
+                .None => break
+            }
+        }
+    } else if first == 0x74 {
+        out.push(1.0)
+    } else if first == 0x66 || first == 0x6E || first == 0x22 || first == 0x7B {
+        out.push(0.0)
+    } else {
+        out.push(c.as_f64()?)
+    }
+}
+
+priv fn nums(root: std.json.Cursor, key: str) -> Vec<f64> fails { std.json.Bad } {
+    let out: Vec<f64> = []
+    let found = root.opt_field(key)?
+    if found is .Some(c) { flatten(c, mut out)? }
+    out
+}
+
+/// El elemento `i`, o `or` si la lista es corta.
+priv fn at(v: Vec<f64>, i: u64, fallback: f64) -> f64 { if i < v.len() { v[i] } else { fallback } }
+
+priv fn whole(v: f64, lo: u64, hi: u64) -> u64 {
+    if v <= lo.to_f64() { return lo }
+    if v >= hi.to_f64() { return hi }
+    std.f64.round(v).to_u64()
+}
+
+/// El factor de tono de Python (1.0 = original, menor = mas agudo) como nota 0 a 35.
+priv fn tone_index(factor: f64) -> u64 {
+    if factor <= 0.0 { return 12 }
+    whole(12.0 - 12.0 * std.f64.ln(factor) / std.f64.ln(2.0), 0, 35)
+}
+
+priv fn pan_index(v: f64) -> u64 { whole(100.0 + v * 100.0, 0, 200) }
+
+/// Los bytes de un .btb (BTB1 + zlib) o de un .json, como texto JSON.
+priv fn btb_json(data: Vec<u8>) -> Vec<u8> {
+    if data.len() > 10 && data[0] == 0x42 && data[1] == 0x54 && data[2] == 0x42 && data[3] == 0x31 {
+        // 4 de marca y 2 de cabecera zlib; los 4 del final son el control
+        return try { std.compress.deflate.inflate_raw(data.slice(6, data.len() - 4), 60000000)? } catch {
+            _ => []
+        }
+    }
+    data.clone()
+}
+
+/// Carga un proyecto de Bottle Beats mini. Devuelve si se pudo.
+pub fn Engine.load_btb(mut e: Engine, data: Vec<u8>) -> bool {
+    let json = btb_json(data)
+    if json.len() == 0 { return false }
+    try {
+        e.apply_btb(json)?
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn Engine.apply_btb(mut e: Engine, json: Vec<u8>) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let sq1 = nums(root, "Patt.mtx_p")?
+    if sq1.len() < 24 * 16 { return false }
+    // lo de la consola queda vacio, para que no suene encima
+    e.stop()
+    e.clear_song()
+    for p in 0..32 { e.mini.clear_pattern(p) }
+    for i in 0..NPARAM {
+        e.mini.par[i] = pdef(i).def
+        e.mini.mods[i] = 0
+    }
+    e.mini.reset_extra()
+    e.btb_channels(root)?
+    let sq2 = nums(root, "Patt.mtx_p2")?
+    let on = nums(root, "Patt.mtx_synth")?
+    let note2 = nums(root, "SQ2.sq2_note")?
+    let len2 = nums(root, "SQ2_max_steps")?
+    let rand2 = nums(root, "SQ2_rand_enabled")?
+    for p in 0..32 {
+        let base = p * PSIZE
+        for i in 0..24 * 16 { e.mini.data[base + M_SQ1 + i] = if at(sq1, p * 384 + i, 0.0) != 0.0 { 1 } else { 0 } }
+        for i in 0..64 {
+            e.mini.data[base + M_SQ2 + i] = if at(sq2, p * 64 + i, 0.0) != 0.0 { 1 } else { 0 }
+            e.mini.data[base + M_NOTE + i] = tone_index(at(note2, p * 64 + i, 1.0)).to_u8()
+        }
+        e.mini.data[base + M_LEN + 1] = whole(at(len2, p, 16.0), 1, 16).to_u8()
+        e.mini.data[base + M_RAND] = whole(at(rand2, p, 0.0), 0, 1).to_u8()
+    }
+    // tracker: paso, sample, nota, volumen y paneo
+    for ch in 0..4 {
+        let active = nums(root, "t${ch}_active")?
+        let sample = nums(root, "t${ch}_sample")?
+        let note = nums(root, "t${ch}_note_index")?
+        let vol = nums(root, "t${ch}_vol")?
+        let pan = nums(root, "t${ch}_pan")?
+        for p in 0..32 {
+            for s in 0..32 {
+                let i = p * 32 + s
+                let a = p * PSIZE + M_TRK + (ch * 32 + s) * 4
+                e.mini.data[a] = if at(active, i, 0.0) != 0.0 { (whole(at(sample, i, 0.0), 0, 11) + 1).to_u8() } else { 0 }
+                e.mini.data[a + 1] = whole(at(note, i, 12.0), 0, 35).to_u8()
+                e.mini.data[a + 2] = whole(at(vol, i, 0.9) * 100.0, 0, 99).to_u8()
+                e.mini.data[a + 3] = pan_index(at(pan, i, 0.0)).to_u8()
+            }
+        }
+    }
+    // controles de SQ1 y SQ2
+    let tones = nums(root, "Seq.sq1_tones")?
+    let vols = nums(root, "Seq.sq1_ch_vols")?
+    let pans = nums(root, "Seq.sq1_pan")?
+    for c in 0..24 {
+        e.mini.par[P_TONE + c] = tone_index(at(tones, c, 1.0))
+        e.mini.par[P_VOL + c] = whole(at(vols, c, 0.9) * 100.0, 0, 100)
+        e.mini.par[P_PAN + c] = pan_index(at(pans, c, 0.0))
+    }
+    let vols2 = nums(root, "SQ2.sq2_ch_vols")?
+    let pans2 = nums(root, "SQ2.sq2_pan")?
+    let lfo_vol = nums(root, "SQ2_lfo_vol_en")?
+    let lfo_vol_n = nums(root, "SQ2_lfo_vol_num")?
+    let lfo_pan = nums(root, "SQ2_lfo_pan_en")?
+    let lfo_pan_n = nums(root, "SQ2_lfo_pan_num")?
+    let env_vol = nums(root, "SQ2_env_vol_en")?
+    let env_vol_n = nums(root, "SQ2_env_vol_num")?
+    let env_pan = nums(root, "SQ2_env_pan_en")?
+    let env_pan_n = nums(root, "SQ2_env_pan_num")?
+    for c in 0..4 {
+        e.mini.par[P_VOL2 + c] = whole(at(vols2, c, 0.9) * 100.0, 0, 100)
+        e.mini.par[P_PAN2 + c] = pan_index(at(pans2, c, 0.0))
+        if at(lfo_vol, c, 0.0) != 0.0 { e.mini.mods[P_VOL2 + c] = (1 + whole(at(lfo_vol_n, c, 0.0), 0, 7)).to_u8() }
+        if at(lfo_pan, c, 0.0) != 0.0 { e.mini.mods[P_PAN2 + c] = (1 + whole(at(lfo_pan_n, c, 0.0), 0, 7)).to_u8() }
+        if at(env_vol, c, 0.0) != 0.0 { e.mini.mods[P_VOL2 + c] = (9 + whole(at(env_vol_n, c, 0.0), 0, 3)).to_u8() }
+        if at(env_pan, c, 0.0) != 0.0 { e.mini.mods[P_PAN2 + c] = (9 + whole(at(env_pan_n, c, 0.0), 0, 3)).to_u8() }
+    }
+    for i in 0..2 { e.btb_synth(root, on, i)? }
+    e.btb_mod(root)?
+    // cancion, tempo y banco
+    let order = nums(root, "Seq.patt_state")?
+    let total = whole(at(nums(root, "Seq.tpt")?, 0, 1.0), 1, 128)
+    for i in 0..128 { e.m[S_ORDER + i] = (whole(at(order, i, 1.0), 1, 32) - 1).to_u8() }
+    e.m[S_LEN] = total.to_u8()
+    e.set_bpm(whole(at(nums(root, "Seq.tempo")?, 0, 100.0), 40, 250))
+    e.mini.bank = whole(at(nums(root, "select_bank")?, 0, 0.0), 0, 2)
+    // el volumen master del programa de Python
+    e.volume = whole(at(nums(root, "Seq.m_vol")?, 0, 0.7) * 100.0, 0, 100)
+    for i in 0..6 { e.levels[i] = 100 }
+    e.lmute = 0
+    e.cur_pat = e.at(S_ORDER)
+    e.pat = e.cur_pat
+    true
+}
+
+priv fn Engine.btb_synth(mut e: Engine, root: std.json.Cursor, on: Vec<f64>, i: u64) fails { std.json.Bad } {
+    let tail = if i == 0 { "" } else { "2" }
+    let notes = nums(root, "Synth_notes$tail")?
+    let cut = nums(root, "Synth_cut$tail")?
+    let res = nums(root, "Synth_res$tail")?
+    let att = nums(root, "attack$tail")?
+    let dec = nums(root, "decay$tail")?
+    let sus = nums(root, "sustain$tail")?
+    let len = nums(root, "Synth_max_steps$tail")?
+    let prefix = if i == 0 { "sy_lfo" } else { "sy2_lfo" }
+    let cut_en = nums(root, "${prefix}_cut_en")?
+    let cut_n = nums(root, "${prefix}_cut_num")?
+    let res_en = nums(root, "${prefix}_res_en")?
+    let res_n = nums(root, "${prefix}_res_num")?
+    let rand = nums(root, if i == 0 { "Synth_rand_en" } else { "Synth_2_rand_en" })?
+    for p in 0..32 {
+        let base = p * PSIZE
+        for s in 0..16 {
+            let a = base + M_SYN + (i * 16 + s) * 6
+            e.mini.data[a] = if at(on, p * 32 + i * 16 + s, 0.0) != 0.0 { 1 } else { 0 }
+            e.mini.data[a + 1] = whole(at(notes, p * 16 + s, 24.0), 0, 59).to_u8()
+            e.mini.data[a + 2] = whole((at(cut, p * 16 + s, 3500.0) - 220.0) / 6780.0 * 255.0, 0, 255).to_u8()
+            e.mini.data[a + 3] = whole(at(res, p * 16 + s, 0.0) / 0.95 * 255.0, 0, 255).to_u8()
+            if at(cut_en, p * 16 + s, 0.0) != 0.0 { e.mini.data[a + 4] = (1 + whole(at(cut_n, p * 16 + s, 0.0), 0, 7)).to_u8() }
+            if at(res_en, p * 16 + s, 0.0) != 0.0 { e.mini.data[a + 5] = (1 + whole(at(res_n, p * 16 + s, 0.0), 0, 7)).to_u8() }
+        }
+        let env = base + M_ADSR + i * 3
+        e.mini.data[env] = whole(at(att, p, 0.05) * 1000.0, 10, 220).to_u8()
+        e.mini.data[env + 1] = whole(at(dec, p, 0.25) * 500.0, 5, 150).to_u8()
+        e.mini.data[env + 2] = whole(at(sus, p, 0.1) * 100.0, 1, 30).to_u8()
+        e.mini.data[base + M_LEN + 2 + i] = whole(at(len, p, 16.0), 1, 16).to_u8()
+        e.mini.data[base + M_RAND + 1 + i] = whole(at(rand, p, 0.0), 0, 1).to_u8()
+    }
+    let b = P_SYN + i * SYN_N
+    let extra = if i == 0 { "synth_extra" } else { "synth2_extra" }
+    let x = root.opt_field(extra)?
+    let flag_chorus = if i == 0 { "Synth_chorus_en" } else { "Synth_2_chorus_en" }
+    let flag_delay = if i == 0 { "Synth_delay_en" } else { "Synth_2_delay_en" }
+    let flag_lofi = if i == 0 { "Synth_lofi_fx_en" } else { "Synth_2_lofi_fx_en" }
+    e.mini.set(b, at(nums(root, "Synth_wave$tail")?, 0, 0.0))
+    e.mini.set(b + 1, at(nums(root, "hpf_val$tail")?, 0, 20.0))
+    e.mini.set(b + 5, at(nums(root, "synth_gain$tail")?, 0, 0.5) * 100.0)
+    e.mini.set(b + 6, at(nums(root, flag_chorus)?, 0, 0.0))
+    e.mini.set(b + 7, at(nums(root, "chorus_rate$tail")?, 0, 0.2) * 100.0)
+    e.mini.set(b + 8, at(nums(root, "chorus_depth$tail")?, 0, 1.0) * 10.0)
+    e.mini.set(b + 10, at(nums(root, flag_delay)?, 0, 0.0))
+    e.mini.set(b + 15, at(nums(root, flag_lofi)?, 0, 0.0))
+    if x is .Some(x) {
+        e.mini.set(b + 9, at(nums(x, "chorus_mix")?, 0, 0.5) * 100.0)
+        e.mini.set(b + 11, at(nums(x, "delay_time")?, 0, 3.0))
+        e.mini.set(b + 12, at(nums(x, "delay_feed_rp")?, 0, 10.0))
+        e.mini.set(b + 13, at(nums(x, "delay_pan")?, 0, 0.0) * 100.0)
+        e.mini.set(b + 14, at(nums(x, "delay_mix")?, 0, 0.5) * 100.0)
+        e.mini.set(b + 16, at(nums(x, "drive")?, 0, 0.8) * 1000.0)
+        e.mini.set(b + 17, at(nums(x, "tape_noise")?, 0, 0.005) * 1000.0)
+        e.mini.set(b + 18, at(nums(x, "lofi_tone")?, 0, 0.5) * 100.0)
+        e.mini.set(b + 19, at(nums(x, "lofi_mix")?, 0, 0.5) * 100.0)
+    }
+}
+
+priv fn Mini.set(mut m: Mini, i: u64, v: f64) {
+    let def = pdef(i)
+    m.par[i] = whole(v, def.lo, def.hi)
+}
+
+/// Reverb y lo-fi de cada canal, notas al azar, sonidos del Drum Synth y samples propios.
+priv fn Engine.btb_channels(mut e: Engine, root: std.json.Cursor) fails { std.json.Bad } {
+    let fx = root.opt_field("fx")?
+    if fx is .Some(x) {
+        // (lista, control, escala)
+        let keys = ["reverb", "rvb_input", "rvb_mix", "rvb_decay", "rvb_filter", "lofi_on", "lofi_drive", "lofi_tape", "lofi_mix", "lofi_tone"]
+        let to = [CH_RVB, CH_INPUT, CH_MIX, CH_DECAY, CH_CUT, CH_LOFI, CH_DRIVE, CH_TAPE, CH_LMIX, CH_TONE]
+        let scale = [1.0f64, 100.0, 100.0, 100.0, 1.0, 1.0, 100.0, 1000.0, 100.0, 100.0]
+        for k in 0..10 {
+            let v = nums(x, keys[k].clone())?
+            let (lo, hi, _def, _big) = chdef(to[k])
+            for c in 0..std.num.min(NCH, v.len()) { e.mini.chp[c * NCHP + to[k]] = whole(v[c] * scale[k], lo, hi) }
+        }
+    }
+    for ch in 0..4 {
+        let key = ["SQ2_rand_n", "SQ2_rand_2", "SQ2_rand_n3", "SQ2_rand_n4"][ch].clone()
+        let v = nums(root, key)?
+        for p in 0..32 {
+            for s in 0..16 {
+                if at(v, p * 16 + s, 0.0) != 0.0 { e.mini.rnd[p * 64 + ch * 16 + s] = 1 }
+            }
+        }
+    }
+    let drum = root.opt_field("drum_synth")?
+    if drum is .Some(d) {
+        let assign = d.opt_field("assign")?
+        if assign is .Some(a) {
+            for c in 0..24 {
+                let one = a.opt_field("$c")?
+                let .Some(x) = one else { continue }
+                let name = x.opt_str("voice")? ?? ""
+                let voice: u64 = if name == "kick" { 0 } else if name == "snare" { 1 } else if name == "hats" { 2 } else { 3 }
+                let params = x.opt_field("params")?
+                let .Some(p) = params else { continue }
+                if voice == 3 { continue }
+                let keys = match voice {
+                    0 => "f_start,f_end,p_decay,a_decay,click,drive,level"
+                    1 => "tone,t_decay,n_cut,n_decay,snappy,drive,level"
+                    _ => "tune,decay,cut,metal,drive,level"
+                }
+                let values: Vec<f64> = []
+                for k in keys.split(",") { values.push(p.f64_or(k.clone(), 0.0)?) }
+                while values.len() < 7 { values.push(0.0) }
+                e.mini.choose_synth(c, voice, values)
+            }
+        }
+    }
+    // un sample que no es del banco se usa si esta en una carpeta `samples`
+    let paths = root.opt_field("wav_files")?
+    if paths is .Some(list) {
+        let list = list
+        for c in 0..NCH {
+            let item = list.next_elem()?
+            let .Some(x) = item else { break }
+            let path = x.as_str()?
+            let parts = path.split("/")
+            if parts.len() == 0 { continue }
+            let base = parts[parts.len() - 1].clone()
+            for have in e.mini.wavs {
+                if have == base && e.mini.dsyn[c * 8] == 0 { e.mini.choose_file(c, have.clone()) }
+            }
+        }
+    }
+}
+
+/// LFOs y envelopes.
+priv fn Engine.btb_mod(mut e: Engine, root: std.json.Cursor) fails { std.json.Bad } {
+    let list = root.opt_field("lfo_list")?
+    if list is .Some(c) {
+        let c = c
+        for k in 0..8 {
+            let item = c.next_elem()?
+            let .Some(x) = item else { break }
+            let wave = x.opt_str("waveform")? ?? "sine"
+            e.mini.par[P_LFO + k * 4] = if wave == "square" { 1 } else if wave == "triangle" { 2 } else if wave == "random" { 3 } else { 0 }
+            e.mini.set(P_LFO + k * 4 + 1, x.f64_or("rate", 1.0)? * 100.0)
+            e.mini.set(P_LFO + k * 4 + 2, x.f64_or("depth", 0.5)? * 100.0)
+            e.mini.set(P_LFO + k * 4 + 3, x.f64_or("center_depth", 0.5)? * 100.0)
+        }
+    }
+    let envs = root.opt_field("lfo_envelope_list")?
+    if envs is .Some(c) {
+        let c = c
+        for k in 0..4 {
+            let item = c.next_elem()?
+            let .Some(x) = item else { break }
+            e.mini.par[P_ENV + k * 4] = if x.bool_or("active", false)? { 1 } else { 0 }
+            e.mini.par[P_ENV + k * 4 + 1] = if x.bool_or("loop", false)? { 1 } else { 0 }
+            e.mini.par[P_ENV + k * 4 + 2] = if x.bool_or("smooth", false)? { 1 } else { 0 }
+            e.mini.set(P_ENV + k * 4 + 3, x.f64_or("step_reset", 16.0)?)
+            // los puntos estan en pixeles del dibujo: 300 x 100 a partir de (115, 20 + 115 k)
+            let pts = nums(x, "points")?
+            if pts.len() >= 4 {
+                for col in 0..ENV_COLS { e.mini.env[k * ENV_COLS + col] = NO_POINT.to_u8() }
+                let top = (20 + k * 115).to_f64()
+                for p in 0..pts.len() / 2 {
+                    let col = whole((pts[p * 2] - 115.0) / 300.0 * 16.0, 0, 16)
+                    let h = whole((1.0 - (pts[p * 2 + 1] - top) / 100.0) * 15.0, 0, 15)
+                    e.mini.env[k * ENV_COLS + col] = h.to_u8()
+                }
+            }
+        }
+    }
+}

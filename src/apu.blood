@@ -10,6 +10,18 @@ struct Pulse { ctl: u64 = 0, per: u64 = 0, timer: u64 = 0, seq: u64 = 0 }
 pub struct Apu {
     m: Vec<u8>
     reg: Vec<u64>
+    samples: Vec<Vec<u8>>
+    sample_ids: Vec<u64>
+    sample_pos: Vec<u64>
+    sample_gain: Vec<f32>
+    bank: u64 = 255
+    /// Filas que suenan con el Drum Synth, y donde va cada una.
+    pub synth: u64 = 0
+    /// Voces del Drum Synth: los golpes se solapan, no se cortan.
+    v_slot: Vec<u64>
+    v_pos: Vec<u64>
+    v_gain: Vec<f32>
+    v_next: u64 = 0
     p1: Pulse = Pulse {}
     p2: Pulse = Pulse {}
     tri_per: u64 = 0
@@ -29,11 +41,44 @@ pub struct Apu {
 }
 
 /// `rom`: banco $C000-$FFFF, de donde el DMC lee los samples.
-pub fn Apu.new(move rom: Vec<u8>) -> Apu { Apu { m: rom, reg: Vec.filled(24, 0) } }
+pub fn Apu.new(move rom: Vec<u8>, move samples: Vec<Vec<u8>>) -> Apu {
+    Apu { m: rom, reg: Vec.filled(41, 0), samples, sample_ids: Vec.filled(16, 255), sample_pos: Vec.filled(16, 0), sample_gain: Vec.filled(16, 0.12), v_slot: Vec.filled(32, 0), v_pos: Vec.filled(32, 0), v_gain: Vec.filled(32, 0.0) }
+}
+
+/// El volumen de un golpe, igual para los samples del banco y para el Drum Synth.
+const DRUM_GAIN: f32 = 0.12
+
+fn Apu.start_voice(mut a: Apu, slot: u64, gain: f32) {
+    let i = a.v_next
+    a.v_next = (i + 1) % 32
+    a.v_slot[i] = slot
+    a.v_pos[i] = 0
+    a.v_gain[i] = gain
+}
 
 pub fn Apu.write(mut a: Apu, w: Write) {
     let v = w.val
     a.reg[w.reg] = v
+    if w.reg == 40 {
+        a.start_voice(PREVIEW_SLOT, DRUM_GAIN)
+        return
+    }
+    if w.reg >= 24 && w.reg < 40 {
+        let lane = w.reg - 24
+        let volume = 15 - std.num.min(v & 15, 15)
+        let accent = if v & 16 != 0 { 1.25 } else { 1.0 }
+        let gain = volume.to_f32() / 15.0 * DRUM_GAIN * accent
+        let own = a.synth & (1 << lane) != 0
+        if own || (a.bank == 3 && lane < 3) {
+            a.start_voice(if own { lane } else { BANK_SLOT + lane }, gain)
+            a.sample_ids[lane] = 255
+        } else if a.bank < 4 {
+            a.sample_ids[lane] = a.bank * 16 + lane
+            a.sample_pos[lane] = 0
+            a.sample_gain[lane] = gain
+        }
+        return
+    }
     match w.reg {
         0 => a.p1.ctl = v
         2 => a.p1.per = (a.p1.per & 0x700) | v
@@ -150,7 +195,7 @@ priv fn Apu.dmc_step(mut a: Apu) {
 }
 
 /// Una muestra a 48 kHz: promedia los ~37 ciclos del chip que le tocan.
-pub fn Apu.sample(mut a: Apu) -> f32 {
+pub fn Apu.sample(mut a: Apu, kit: Vec<Vec<f32>>) -> f32 {
     a.frac += CPU
     let n = a.frac / RATE
     a.frac = a.frac % RATE
@@ -186,5 +231,30 @@ pub fn Apu.sample(mut a: Apu) -> f32 {
     // pasa bajos de 14 kHz y pasa altos de 37 Hz, como la salida de la consola
     a.low += (x - a.low) * 0.84
     a.hp += (a.low - a.hp) * 0.00483
-    a.low - a.hp
+    let drums: f32 = 0.0
+    for i in 0..16 {
+        let id = a.sample_ids[i]
+        if id != 255 {
+            let at = a.sample_pos[i] / 2
+            if at < a.samples[id].len() {
+                drums += (a.samples[id][at].to_f32() - 128.0) / 128.0 * a.sample_gain[i]
+                a.sample_pos[i] += 1
+            } else {
+                a.sample_ids[i] = 255
+            }
+        }
+    }
+    for i in 0..32 {
+        let g = a.v_gain[i]
+        if g == 0.0 { continue }
+        let slot = a.v_slot[i]
+        let at = a.v_pos[i]
+        if at < kit[slot].len() {
+            drums += kit[slot][at] * g
+            a.v_pos[i] = at + 1
+        } else {
+            a.v_gain[i] = 0.0
+        }
+    }
+    a.low - a.hp + drums
 }

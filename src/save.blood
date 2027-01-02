@@ -1,0 +1,185 @@
+/// Guardado automatico: la memoria de la cancion, el banco, los colores y el Drum Synth en un archivo.
+namespace beats
+
+const SAVE_MAGIC: str = "BBPC1"
+const SRAM_LEN: u64 = 8192
+
+priv fn env_or(name: str) -> str needs { std.sys.Env } {
+    try { std.os.env(name)? } catch { NotFound => "" }
+}
+
+/// Carpeta del guardado; vacia si el sistema no dice donde.
+pub fn save_dir() -> str needs { std.sys.Env } {
+    let win = env_or("APPDATA")
+    if win != "" { return "$win/BottleBeats" }
+    let xdg = env_or("XDG_DATA_HOME")
+    if xdg != "" { return "$xdg/BottleBeats" }
+    let home = env_or("HOME")
+    if home != "" { return "$home/.local/share/BottleBeats" }
+    ""
+}
+
+/// Todo lo que se guarda, en un solo bloque.
+pub fn snapshot(e: Engine, skin: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(SAVE_MAGIC)
+    let v = std.bytes.Bytes.into_vec(move out)
+    v.push(e.bank.to_u8())
+    v.push(skin.to_u8())
+    for i in 0..SRAM_LEN { v.push(e.m[SONG + i]) }
+    let text = std.bytes.Bytes.new()
+    text.push_str(e.synth.to_text())
+    // controles de los efectos (los niveles arrancan apagados)
+    let line = "fx"
+    for v in e.fxp { line.push(" $v") }
+    text.push_str(line)
+    text.push_str("\naudio ${e.volume} ${e.buffer}")
+    text.push_str("\nlang ${e.lang}")
+    let mixer = "\nlevels ${e.lmute}"
+    for v in e.levels { mixer.push(" $v") }
+    text.push_str(mixer)
+    text.push_str(e.mini.to_text())
+    for b in std.bytes.Bytes.into_vec(move text) { v.push(b) }
+    v
+}
+
+/// Repone un guardado y devuelve los colores. Un archivo de otra cosa se ignora.
+pub fn restore(mut e: Engine, data: Vec<u8>) -> u64 {
+    let head = SAVE_MAGIC.len() + 2
+    if data.len() < head + SRAM_LEN { return 0 }
+    let magic = std.bytes.Bytes.from_vec(data.slice(0, SAVE_MAGIC.len()))
+    if std.bytes.Bytes.into_str_lossy(move magic) != SAVE_MAGIC { return 0 }
+    e.bank = data[SAVE_MAGIC.len()].to_u64() % 5
+    let skin = data[SAVE_MAGIC.len() + 1].to_u64() % SKINS
+    for i in 0..SRAM_LEN { e.m[SONG + i] = data[head + i] }
+    let text = std.bytes.Bytes.from_vec(data.slice(head + SRAM_LEN, data.len()))
+    let rest = std.bytes.Bytes.into_str_lossy(move text)
+    e.mini.reset_extra()
+    for line in rest.split("\n") {
+        let words = line.split(" ")
+        e.mini.from_line(words)
+        if words.len() == 8 && words[0] == "levels" {
+            try {
+                e.lmute = std.num.parse_u64(words[1])? & 63
+                for i in 0..6 { e.levels[i] = std.num.min(std.num.parse_u64(words[i + 2])?, 100) }
+            } catch {
+                std.Malformed { .. } => {}
+                std.Overflow { .. } => {}
+            }
+        }
+        if words.len() == 2 && words[0] == "lang" { e.lang = if words[1] == "1" { 1 } else { 0 } }
+        if words.len() == 3 && words[0] == "audio" {
+            try {
+                e.volume = std.num.min(std.num.parse_u64(words[1])?, 100)
+                e.buffer = std.num.parse_u64(words[2])? % 4
+            } catch {
+                std.Malformed { .. } => {}
+                std.Overflow { .. } => {}
+            }
+        }
+        if words.len() != FX_PARAMS + 1 || words[0] != "fx" { continue }
+        for i in 0..FX_PARAMS {
+            try {
+                e.fxp[i] = std.num.clamp(std.num.parse_u64(words[i + 1])?, fx_min(i), fx_max(i))
+            } catch {
+                std.Malformed { .. } => {}
+                std.Overflow { .. } => {}
+            }
+        }
+    }
+    e.synth.from_text(rest)
+    skin
+}
+
+pub fn load_save(dir: str) -> Vec<u8> needs { std.sys.Fs } {
+    if dir == "" { return [] }
+    try {
+        std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded("$dir/song.btblood", 2000000)?)
+    } catch {
+        // el guardado de la version anterior
+        std.sys.IoError { .. } => read_file("$dir/song.sav")
+    }
+}
+
+/// Devuelve si se pudo escribir.
+pub fn write_save(dir: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    if dir == "" { return false }
+    try {
+        std.sys.Fs.create_dir(dir)?
+    } catch {
+        // ya existe
+        std.sys.IoError { .. } => {}
+    }
+    try {
+        std.sys.Fs.write_atomic("$dir/song.btblood", data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// El contenido de un archivo, o vacio si no se puede leer.
+pub fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(path, 8000000)?)
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+}
+
+/// Los proyectos que se pueden abrir: los de la carpeta de guardado y los de la carpeta de trabajo.
+pub fn list_projects(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for folder in ["$dir/projects", "."] {
+        try {
+            for entry in std.sys.Fs.list(folder)? {
+                let name = entry.name.clone()
+                if is_project(name) { out.push("$folder/$name") }
+            }
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+    }
+    out
+}
+
+pub fn is_project(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".btblood") || low.ends_with(".btb") || low.ends_with(".json")
+}
+
+/// Guarda todo en el primer nombre libre. Devuelve el nombre, o vacio si no se pudo.
+pub fn save_project(dir: str, data: Vec<u8>) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("$dir/projects")?
+        for i in 1..1000 {
+            let name = "song$i.btblood"
+            if !std.sys.Fs.exists("$dir/projects/$name")? {
+                std.sys.Fs.write_atomic("$dir/projects/$name", data)?
+                return name
+            }
+        }
+        ""
+    } catch {
+        std.sys.IoError { .. } => ""
+    }
+}
+
+/// Abre un .btblood (o el guardado) y un .btb o .json de Bottle Beats mini. Devuelve los colores
+/// que quedan, o nada si el archivo no sirve.
+pub fn open_project(mut e: Engine, data: Vec<u8>, skin: u64) -> Option<u64> {
+    let magic = SAVE_MAGIC.len()
+    if data.len() > magic {
+        let head = std.bytes.Bytes.from_vec(data.slice(0, magic))
+        if std.bytes.Bytes.into_str_lossy(move head) == SAVE_MAGIC {
+            e.stop()
+            // el idioma es de quien usa el programa, no del proyecto
+            let lang = e.lang
+            let colors = restore(mut e, data)
+            e.lang = lang
+            return .Some(colors)
+        }
+    }
+    if e.load_btb(data) { return .Some(skin) }
+    .None
+}

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="300" viewBox="0 0 1400 300">
+ <rect width="1200" height="300" fill="none"/>
+ <g transform="translate(24 28)">
+  <rect width="244" height="244" rx="30" fill="#eee8d0"/>
+  <rect x="28" y="28" width="188" height="188" rx="20" fill="#d7d0b8"/>
+  <path fill="#173d49" d="M77 45h90v20h-12v19h-10v86h-46V84H89V65H77z"/>
+  <path fill="#87cc39" d="M99 117h25v20h22v-20h25v45h-72z"/>
+  <rect x="54" y="186" width="136" height="13" fill="#c65b3b"/>
+ </g>
+ <g transform="translate(318 38)">
+  <text x="0" y="110" font-family="Courier New,monospace" font-size="94" font-weight="bold" letter-spacing="4" fill="#173d49">BOTTLE</text>
+  <text x="0" y="200" font-family="Courier New,monospace" font-size="94" font-weight="bold" letter-spacing="4" fill="#c65b3b">BEATS</text>
+  <text x="5" y="240" font-family="Arial,sans-serif" font-size="25" font-weight="700" letter-spacing="5" fill="#52666a">8-BIT CHIPTUNE STUDIO</text>
+  <text x="770" y="240" font-family="Arial,sans-serif" font-size="19" font-weight="700" letter-spacing="2" fill="#c65b3b">MADE WITH BLOOD</text>
+ </g>
+</svg>

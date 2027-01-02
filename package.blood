@@ -1,12 +1,12 @@
 Package {
     name: "beats"
-    version: "0.1.0"
+    version: "0.9.0"
     entry: "beats.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
-    windows: Windows { icon: "assets/bottlebeats.ico", product: "Bottle Beats 8blood-bits", description: "Bottle Beats 8blood-bits", company: "Danubio Rodriguez" }
+    windows: Windows { icon: "assets/bottlebeats.ico", product: "Bottle Beats - 8-Bit Chiptune Studio", description: "8-Bit Chiptune Studio - Made with Blood", company: "Danubio Rodriguez" }
     ffi: Ffi {
         symbols: ["beats_audio_open", "beats_audio_write", "beats_audio_close"]
         windows: Link { c_sources: ["native/audio_win.c"], libs: ["winmm"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }

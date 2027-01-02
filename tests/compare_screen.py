@@ -20,8 +20,9 @@ def shot(frames, *tab):
     return d
 
 
-def diff(d, ref, rows=range(28)):
-    """Pixeles distintos: a cada color de la NES le corresponde un unico RGB. Las filas 28 y 29 (la ayuda) son propias de la PC."""
+def diff(d, ref, rows=range(28), own=()):
+    """Pixeles distintos: a cada color de la NES le corresponde un unico RGB. Las filas 28 y 29 (la ayuda) son propias de la PC,
+    y tambien las celdas (columna, fila) de `own`."""
     im, bad, seen = list(ref.getdata()), 0, {}
     for i in (y * 2048 + k for y in rows for k in range(2048)):
         seen.setdefault(d[i], {}).setdefault(im[i], []).append(i)
@@ -29,7 +30,7 @@ def diff(d, ref, rows=range(28)):
     for m in seen.values():
         top = max(m, key=lambda k: len(m[k]))
         where += [i for k, v in m.items() if k != top for i in v]
-    return where
+    return [i for i in where if (i % 256 // 8, i // 2048) not in own]
 
 
 stop = Image.open(os.path.join(HERE, "ref_stop.png")).convert("RGB")
@@ -45,8 +46,10 @@ for name, tab, rows in (("mix", "4", range(28)), ("song", "6", range(28)), ("dem
     for kind, when in (("", [0]), ("_play", range(130, 165))):
         if name == "demo" and kind:
             continue                                      # ahi la NES toca el patron, igual que en SEQ
+        # la PC tiene una pagina mas en MIX y mas demos: el numero de paginas no coincide
+        own = {(4, 3)} if name == "mix" else {(11, 4)} if name == "demo" else ()
         ref = Image.open(os.path.join(HERE, f"ref_{name}{kind}.png")).convert("RGB")
-        f, w = min(((f, diff(shot(f, tab, "song"), ref, rows)) for f in when), key=lambda t: len(t[1]))
+        f, w = min(((f, diff(shot(f, tab, "song"), ref, rows, own)) for f in when), key=lambda t: len(t[1]))
         print(name + kind, "cuadro", f, len(w), "pixeles distintos", [(i % 256, i // 256) for i in w[:5]])
         fails += bool(w)
 sys.exit(fails)

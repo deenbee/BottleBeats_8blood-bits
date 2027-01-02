@@ -1,0 +1,80 @@
+/// Los sonidos propios de cada canal: un .wav de una carpeta `samples` o un sonido del Drum Synth.
+/// Se guarda cual es; el audio se arma aca cuando hace falta.
+namespace beats
+
+/// Carpetas donde se buscan los .wav: la de guardado, la de trabajo y la que esta junto al programa.
+pub fn sample_dirs(dir: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if dir != "" { out.push("$dir/samples") }
+    out.push("samples")
+    let exe = exe_dir()
+    if exe != "" { out.push("$exe/samples") }
+    out
+}
+
+/// Nombres de los .wav que hay, sin repetir.
+pub fn list_wavs(dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for folder in dirs {
+        try {
+            for entry in std.sys.Fs.list(folder)? {
+                let name = entry.name.clone()
+                if !std.text.ascii_lower_str(name).ends_with(".wav") || name.contains("\n") { continue }
+                let seen = false
+                for have in out { if have == name { seen = true } }
+                if !seen && out.len() < 64 { out.push(name.clone()) }
+            }
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+    }
+    out
+}
+
+/// El audio de un .wav por su nombre; vacio si no esta o no se entiende.
+pub fn load_wav(dirs: Vec<str>, name: str) -> Vec<i16> needs { std.sys.Fs } {
+    if name.contains("/") || name.contains("\\") { return [] }
+    for folder in dirs {
+        let data = read_file("$folder/$name")
+        if data.len() > 0 { return wav_stereo(data) }
+    }
+    []
+}
+
+/// El canal toca ese .wav (se carga despues).
+pub fn Mini.choose_file(mut m: Mini, ch: u64, name: str) {
+    m.clear_own(ch)
+    m.own_name[ch] = name.clone()
+    m.waiting = true
+}
+
+/// El canal toca un sonido del Drum Synth: voz y sus 7 numeros.
+pub fn Mini.choose_synth(mut m: Mini, ch: u64, voice: u64, p: Vec<f64>) {
+    m.clear_own(ch)
+    m.dsyn[ch * 8] = voice + 1
+    for i in 0..7 { m.dsyn[ch * 8 + 1 + i] = std.f64.round(std.f64.max(0.0, p[i]) * 10000.0).to_u64() }
+    m.waiting = true
+}
+
+/// Arma los sonidos del Drum Synth que faltan (no necesita archivos).
+pub fn Mini.make_synths(mut m: Mini, noise: Vec<f64>) {
+    for ch in 0..NCH {
+        if m.own[ch] != 0 && m.samples[m.own[ch] - 1].len() > 0 { continue }
+        let v = m.dsyn[ch * 8]
+        if v == 0 || v > 3 { continue }
+        let p = [m.dsyn[ch * 8 + 1 + i].to_f64() / 10000.0 for i in 0..7]
+        let mono = synth_render(v - 1, synth_clamp(v - 1, p), noise)
+        let data: Vec<i16> = Vec.with_capacity(mono.len() * 2)
+        for x in mono {
+            let s = to_i16(x)
+            data.push(s)
+            data.push(s)
+        }
+        m.put_own(ch, data)
+    }
+}
+
+/// Los canales cuyo .wav todavia no se cargo.
+pub fn Mini.missing_files(m: Mini) -> Vec<u64> {
+    [ch for ch in 0..NCH if m.own_name[ch] != "" && (m.own[ch] == 0 || m.samples[m.own[ch] - 1].len() == 0)]
+}

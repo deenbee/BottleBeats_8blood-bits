@@ -33,6 +33,9 @@ pub const VOFF: u64 = 0xCD85
 pub const NOTES: u64 = 0xCE59
 pub const LANE_NAMES: u64 = 0xCE71
 pub const HEXD: u64 = 0xCE40
+/// Instrumentos (16 x 8 bytes) y segunda pagina de bateria (19 filas x 8 bytes) en la RAM de la cancion.
+pub const S_INST_ADDR: u64 = 0x7920
+pub const S_DRUM_ADDR: u64 = 0x7E20
 
 /// Banco fijo del ROM ($C000-$FFFF): tablas, macros de bateria y samples.
 pub fn rom() -> str {

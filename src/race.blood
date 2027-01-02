@@ -1,0 +1,834 @@
+/// Bottle Racer: carrera en perspectiva, esquivando botellas. Portado de src/race.asm.
+/// Cada 2 lineas la ruta cambia de desplazamiento, como en la consola. Aca ademas se dibuja punto a punto,
+/// para tener pistas de distinto ancho que se ensanchan y se angostan.
+namespace beats
+
+const SEGMENTS: u64 = 52
+const OBJECTS: u64 = 8
+const CAR_Y: u64 = 84
+const GOLD: u64 = 3
+const TREE: u64 = 4
+const RIVAL: u64 = 5
+
+pub const TRACKS: u64 = 5
+/// Medio ancho de un carril a la altura del auto, en puntos.
+const LANE_HALF: u64 = 17
+/// Medio ancho de cada ramal de la bifurcacion (3 carriles).
+const BRANCH: f64 = 51.0
+/// Unidades de pista que tarda en cambiar de ancho.
+const BLEND: f64 = 10.0
+
+/// Un lugar del recorrido. `layout`: sus anchos (ver `track_parts`). `theme`: el paisaje. `land`: lo que se
+/// ve al fondo, 0 mar, 1 cerros, 2 canon. `left` y `right`: a donde lleva cada ramal al final.
+@derive(Copy)
+pub struct Place { layout: u64, theme: u64, land: u64, left: u64, right: u64 }
+
+/// Los primeros `TRACKS` se pueden elegir para arrancar; a todos se llega por las bifurcaciones.
+pub fn place_name(p: u64) -> str {
+    ["COAST", "HIGHWAY", "CANYON", "CITY", "NIGHT", "SUNSET BAY", "SNOW PASS", "DOWNTOWN", "GREEN HILLS"
+        "RED DUSK", "DESERT NIGHT", "ALPS"][p % 12].clone()
+}
+
+priv fn place(p: u64) -> Place {
+    let row = [
+        [0u64, 0, 0, 5, 1], [1, 0, 1, 3, 6], [2, 0, 2, 9, 6], [3, 4, 1, 7, 8]
+        [4, 3, 1, 7, 10], [0, 2, 0, 4, 2], [2, 1, 1, 11, 8], [3, 5, 1, 4, 1]
+        [4, 0, 1, 2, 0], [2, 2, 2, 10, 3], [1, 3, 2, 0, 11], [1, 1, 1, 5, 9]
+    ][p % 12]
+    Place { layout: row[0], theme: row[1], land: row[2], left: row[3], right: row[4] }
+}
+
+/// Tramos de cada pista, que se repiten: (largo en unidades, carriles).
+priv fn track_parts(t: u64) -> Vec<(u64, u64)> {
+    match t {
+        0 => [(90u64, 4u64), (60, 3), (70, 5), (50, 2), (80, 3)]
+        1 => [(100u64, 6u64), (60, 4), (90, 5), (50, 3), (80, 6), (40, 2)]
+        2 => [(60u64, 3u64), (50, 2), (60, 4), (70, 2), (40, 5), (60, 3)]
+        3 => [(80u64, 4u64), (60, 6), (70, 4), (50, 2), (90, 5)]
+        _ => [(90u64, 3u64), (60, 4), (50, 5), (70, 3), (40, 2)]
+    }
+}
+
+/// Carriles y medio ancho de la ruta en el punto `p` de la pista.
+priv fn road_at(t: u64, p: f64) -> (u64, f64) {
+    let parts = track_parts(t)
+    let total: u64 = 0
+    for part in parts { total += part.0 }
+    let at = p - std.f64.floor(p / total.to_f64()) * total.to_f64()
+    let start = 0.0
+    let before = parts[parts.len() - 1].1
+    for part in parts {
+        let end = start + part.0.to_f64()
+        if at < end {
+            let now = (part.1 * LANE_HALF).to_f64()
+            let blend = std.f64.min((at - start) / BLEND, 1.0)
+            let from = (before * LANE_HALF).to_f64()
+            return (part.1, from + (now - from) * blend)
+        }
+        start = end
+        before = part.1
+    }
+    (before, (before * LANE_HALF).to_f64())
+}
+
+/// `lane`: lugar a lo ancho, en milesimos del medio ancho. `turn`: cuadros que faltan para darse vuelta.
+@derive(Copy)
+pub struct Obj { kind: u64 = 0, z: u64 = 0, y: u64 = 0, lane: i64 = 0, done: bool = false, oncoming: bool = false, turn: u64 = 0 }
+
+pub struct Race {
+    /// El lugar donde se arranca y el lugar por el que se va.
+    pub track: u64 = 0
+    pub place: u64 = 0
+    /// Posicion lateral, 0 = centro.
+    px: i64 = 0
+    pxf: i64 = 0
+    speed: u64 = 0
+    speedf: u64 = 0
+    curve: i64 = 0
+    target: i64 = 0
+    length: u64 = 6
+    time: u64 = 50
+    frames: u64 = 50
+    pub stage: u64 = 1
+    dist: u64 = 480
+    pub score: u64 = 0
+    turbo: u64 = 0
+    safe: u64 = 0
+    gap: u64 = 6
+    rival_gap: u64 = 2
+    rivals: u64 = 0
+    pub new_best: bool = false
+    cam: u64 = 0
+    /// Desplazamiento del horizonte, x 256.
+    hill: u64 = 0
+    objects: Vec<Obj> = Vec.filled(8, Obj {})
+    /// Tablas: cielo, las dos pistas, curvas, profundidad, carriles, cerca, lejos y medidas por clase.
+    data: Vec<Vec<u8>> = []
+}
+
+priv fn Race.load(mut r: Race) {
+    if r.data.len() != 0 { return }
+    let all = [
+        beats.nes.r_sky(), beats.nes.r_roada(), beats.nes.r_roadb(), beats.nes.r_curve(), beats.nes.r_ztab()
+        beats.nes.r_off(), beats.nes.r_near(), beats.nes.r_far(), beats.nes.r_objb(), beats.nes.r_szw()
+        beats.nes.r_szr(), beats.nes.r_szc(), beats.nes.r_szh(), beats.nes.race_pal(), beats.nes.pal_sets()
+    ]
+    for h in all {
+        let v: Vec<u8> = []
+        try { let _ = v.push_hex_decoded(h)? } catch {
+            std.Malformed { .. } => {}
+        }
+        r.data.push(move v)
+    }
+}
+
+pub fn Ui.race_start(mut u: Ui, mut e: Engine) {
+    let data = std.mem.take(mut u.race.data)
+    let track = u.race.track
+    u.race = Race { data, track, place: track }
+    u.race.load()
+    u.game.mode = G_RACE
+    e.trigs = 0
+    if e.play == 0 { e.start(true) }
+}
+
+pub fn Ui.race_frame(mut u: Ui, mut e: Engine) {
+    u.race.frame(mut e, u.pad)
+    if u.race.time == 0 {
+        u.game.mode = G_RESULT
+        u.game.cool = 40
+        if u.race.score > e.best(RACE_BEST) {
+            e.set_best(RACE_BEST, u.race.score)
+            u.race.new_best = true
+        }
+    }
+}
+
+priv fn Race.points(mut r: Race, v: u64) { r.score = (r.score + v) & 0xFFFF }
+
+/// Donde esta el auto en la pista, en unidades de 256.
+priv fn Race.position(r: Race) -> f64 {
+    ((r.stage - 1) * 480 + 480 - r.dist).to_f64() + (r.cam & 255).to_f64() / 256.0
+}
+
+/// La ruta a `rel` unidades de camara por delante.
+priv fn Race.road(r: Race, rel: f64) -> (u64, f64) {
+    let (n, half) = road_at(place(r.place).layout, r.position() + rel)
+    let left = r.end_in(rel)
+    let k = if left < 110.0 {
+        std.f64.min((110.0 - left) / 40.0, 1.0)
+    } else if r.stage > 1 && left > 420.0 {
+        std.f64.min((left - 420.0) / 60.0, 1.0)
+    } else {
+        0.0
+    }
+    if k <= 0.0 { return (n, half) }
+    let now = half + (BRANCH - half) * k
+    (std.num.clamp(std.f64.round(now / LANE_HALF.to_f64()).to_i64(), 2, 6).to_u64(), now)
+}
+
+/// Unidades que faltan, desde `rel` por delante, para el final del tramo.
+priv fn Race.end_in(r: Race, rel: f64) -> f64 { r.dist.to_f64() - (r.cam & 255).to_f64() / 256.0 - rel }
+
+/// Cuanto se separaron los dos ramales en `rel`: 0 es una sola ruta, 1 separados del todo.
+priv fn Race.split(r: Race, rel: f64) -> f64 { std.f64.max(std.f64.min((70.0 - r.end_in(rel)) / 50.0, 1.0), 0.0) }
+
+/// Corrimiento del centro de cada ramal a la altura del auto.
+priv fn Race.fork_here(r: Race) -> i64 {
+    let (_, half) = r.here()
+    let s = r.split(65000.0 / (CAR_Y.to_f64() + 8.0) / 256.0)
+    std.f64.round(s * 1.3 * (6.0 + 0.72 * CAR_Y.to_f64()) * half / 68.0).to_i64()
+}
+
+/// La ruta a la altura del auto.
+priv fn Race.here(r: Race) -> (u64, f64) { r.road(65000.0 / (CAR_Y.to_f64() + 8.0) / 256.0) }
+
+/// Centro del carril `j` de `n`.
+priv fn lane_at(j: u64, n: u64) -> i64 { (j.to_i64() * 2 + 1 - n.to_i64()) * 1000 / n.to_i64() }
+
+priv fn Race.put(mut r: Race, i: u64, kind: u64, lane: i64, oncoming: bool, turn: u64) {
+    r.objects[i] = Obj { kind, lane, oncoming, turn, done: false, y: 254, z: (r.cam + 0x1F00) & 0xFFFF }
+}
+
+priv fn Race.frame(mut r: Race, mut e: Engine, pad: u64) {
+    // reloj: siempre 60 cuadros por segundo
+    r.frames -= 1
+    if r.frames == 0 {
+        r.frames = 60
+        if r.time > 0 { r.time -= 1 }
+        if r.time == 0 { return }
+    }
+    if r.safe > 0 { r.safe -= 1 }
+    // velocidad
+    let top: u64 = 63
+    if r.turbo > 0 {
+        r.turbo -= 1
+        top = 80
+        r.speedf += 160
+        if r.speedf > 255 {
+            r.speedf -= 256
+            r.speed += 1
+        }
+    }
+    let side = if r.px < 0 { -r.px } else { r.px }
+    let (_, half) = r.here()
+    // en la bifurcacion cada ramal es una ruta aparte
+    let fork = r.fork_here()
+    if fork > 0 {
+        side -= fork
+        if side < 0 { side = -side }
+    }
+    if side >= half.to_i64() && r.speed >= 28 { r.speed -= 1 }
+    if pad & B_B == 0 && pad & B_A != 0 {
+        r.speedf += 52
+        if r.speedf > 255 {
+            r.speedf -= 256
+            r.speed += 1
+        }
+    } else {
+        let slow: u64 = if pad & B_B != 0 { 220 } else { 40 }
+        let now = r.speed * 256 + r.speedf
+        now = if now > slow { now - slow } else { 0 }
+        r.speed = now / 256
+        r.speedf = now & 255
+    }
+    if r.speed > top { r.speed -= 1 }
+    // avanzar
+    let before = r.cam >> 8
+    r.cam = (r.cam + r.speed) & 0xFFFF
+    if r.cam >> 8 != before { r.unit(mut e) }
+    // la curva empuja hacia afuera y corre el horizonte
+    let bend = if r.curve < 0 { -r.curve } else { r.curve }
+    let force = (bend.to_u64() * r.speed / 4).to_i64()
+    let at = r.px * 256 + r.pxf
+    if r.curve >= 0 {
+        at -= force
+        r.hill = (r.hill + force.to_u64()) & 0xFFFF
+    } else {
+        at += force
+        r.hill = (r.hill + 0x10000 - force.to_u64()) & 0xFFFF
+    }
+    r.px = at >> 8
+    r.pxf = at - r.px * 256
+    let turn: i64 = if r.speed == 0 { 0 } else if r.speed < 20 { 1 } else { 2 }
+    if pad & B_R != 0 { r.px += turn }
+    if pad & B_L != 0 { r.px -= turn }
+    let limit = std.num.min(half.to_i64() + 20, 104) + r.fork_here()
+    r.px = std.num.clamp(r.px, -limit, limit)
+    r.move_objects(mut e)
+    // botellas nuevas, con un sonido de la cancion si esta sonando
+    if r.gap == 0 && r.dist > 110 && (e.play == 0 || e.trigs != 0) { r.spawn(mut e) }
+    e.trigs = 0
+}
+
+priv fn Race.move_objects(mut r: Race, mut e: Engine) {
+    for k in 0..OBJECTS {
+        let i = OBJECTS - 1 - k
+        let o = r.objects[i]
+        if o.kind == 0 { continue }
+        if o.kind >= RIVAL {
+            if o.turn > 0 {
+                o.turn -= 1
+                // se da vuelta solo si todavia esta lejos
+                let ahead = ((o.z + 0x10000 - r.cam) & 0xFFFF) >> 8
+                if o.turn == 0 && ahead >= 10 && ahead < 0x28 { o.oncoming = !o.oncoming }
+            }
+            let pace = [44u64, 36, 40][o.kind - RIVAL]
+            o.z = (o.z + if o.oncoming { 0x10000 - pace * 2 / 3 } else { pace }) & 0xFFFF
+            r.objects[i] = o
+        }
+        let rel = (o.z + 0x10000 - r.cam) & 0xFFFF
+        let hi = rel >> 8
+        if hi >= 0xF0 {
+            o.y = 255
+        } else if hi >= 0x28 {
+            r.objects[i].kind = 0
+            continue
+        } else if hi >= 0x20 {
+            o.y = 254
+        } else if hi >= 8 {
+            o.y = r.data[7][(rel >> 5) - 64].to_u64()
+        } else {
+            o.y = r.data[6][rel >> 3].to_u64()
+        }
+        r.objects[i] = o
+        if o.y == 254 { continue }
+        if o.y >= CAR_Y {
+            if !o.done {
+                r.objects[i].done = true
+                r.touch(mut e, i)
+            }
+            if o.y >= 104 { r.objects[i].kind = 0 }
+        } else if o.y < 72 {
+            // se volvio a adelantar: puede chocar de nuevo
+            r.objects[i].done = false
+        }
+    }
+}
+
+/// El objeto llego a la altura del auto.
+priv fn Race.touch(mut r: Race, mut e: Engine, i: u64) {
+    let o = r.objects[i]
+    if o.kind == TREE { return }
+    let (_, half) = r.here()
+    let d = o.lane * half.to_i64() / 1000 - r.px + if o.lane < 0 { -r.fork_here() } else { r.fork_here() }
+    if d < 0 { d = -d }
+    let width: i64 = if o.kind < RIVAL { 18 } else { 22 }
+    if d >= width {
+        // esquivada, o rival adelantado
+        if o.kind != GOLD { r.points(if o.kind < RIVAL { 1 } else if o.oncoming { 8 } else { 5 }) }
+        return
+    }
+    if o.kind == GOLD {
+        r.objects[i].kind = 0
+        r.turbo = 150
+        e.preview = 6
+        r.points(10)
+        return
+    }
+    if r.safe != 0 { return }
+    if o.kind >= RIVAL && !o.oncoming {
+        // choque con un rival: sigue su camino y el auto queda atras
+        r.speed = std.num.min(r.speed, 20)
+    } else {
+        r.objects[i].kind = 0
+        r.speed = r.speed / 4
+    }
+    r.turbo = 0
+    r.safe = 70
+    e.preview = 1
+}
+
+/// Cada 256 unidades de pista.
+priv fn Race.unit(mut r: Race, mut e: Engine) {
+    if r.gap > 0 { r.gap -= 1 }
+    r.rival_gap -= 1
+    if r.rival_gap == 0 {
+        if r.dist > 110 { r.rival(mut e) } else { r.rival_gap = 1 }
+    }
+    if r.curve > r.target { r.curve -= 1 } else if r.curve < r.target { r.curve += 1 }
+    r.length -= 1
+    if r.length == 0 {
+        r.length = (e.roll() & 15) + 14
+        // curvas mas cerradas en cada etapa
+        let max = std.num.min(r.stage * 2 + 4, 15)
+        let roll = e.roll()
+        let v = (roll & 15).to_i64()
+        if v.to_u64() >= max { v = 0 }
+        r.target = if roll & 64 != 0 { -v } else { v }
+    }
+    r.dist -= 1
+    if r.dist != 0 {
+        if r.dist & 7 == 0 { r.points(1) }
+        return
+    }
+    // punto de control: el ramal elegido decide el lugar que sigue; tiempo extra
+    let off = std.f64.round(1.3 * (6.0 + 0.72 * CAR_Y.to_f64()) * BRANCH / 68.0).to_i64()
+    let here = place(r.place)
+    if r.px < 0 {
+        r.place = here.left
+        r.px += off
+    } else {
+        r.place = here.right
+        r.px -= off
+    }
+    for i in 0..OBJECTS { r.objects[i].kind = 0 }
+    r.stage += 1
+    r.dist = 480
+    let bonus = [42u64, 40, 38, 37, 36, 35, 34][std.num.min(r.stage, 8) - 2]
+    r.time = std.num.min(r.time + bonus, 99)
+    e.preview = 4
+    r.points(50)
+}
+
+priv fn Race.rival(mut r: Race, mut e: Engine) {
+    r.rival_gap = 12
+    let i: u64 = 6
+    if r.objects[i].kind != 0 { i = 7 }
+    if r.objects[i].kind != 0 { return }
+    let kind = [5u64, 6, 7, 6][e.roll() & 3]
+    // por turno: uno normal, uno de frente (por la izquierda) y uno que se da vuelta en el camino
+    let mood = r.rivals % 3
+    r.rivals += 1
+    let oncoming = mood == 1
+    let (n, _) = r.road(31.0)
+    let left = std.num.max(n / 2, 1)
+    e.random()
+    let pick = e.rng ^ e.frame
+    let lane = lane_at(pick % if oncoming { left } else { n }, n)
+    let turn: u64 = if mood == 2 { 30 + (e.roll() & 31) } else { 0 }
+    r.put(i, kind, lane, oncoming, turn)
+}
+
+priv fn Race.spawn(mut r: Race, mut e: Engine) {
+    for k in 0..4 {
+        let i = 3 - k
+        if r.objects[i].kind != 0 { continue }
+        let pick = e.roll() & 15
+        let kind: u64 = if pick >= 14 { 3 } else if pick & 1 == 0 { 1 } else { 2 }
+        let (n, _) = r.road(31.0)
+        r.put(i, kind, lane_at((e.roll() ^ e.frame) % n, n), false, 0)
+        r.gap = [7u64, 6, 5, 5, 4, 4, 3, 3][std.num.min(r.stage, 8) - 1]
+        return
+    }
+}
+
+priv fn signed(b: u8) -> i64 { if b < 128 { b.to_u64().to_i64() } else { b.to_u64().to_i64() - 256 } }
+
+pub fn Screen.draw_race(mut s: Screen, e: Engine, u: Ui) {
+    let r = u.race
+    if r.data.len() < 15 { return }
+    // cada etapa tiene su paisaje: dia, nieve, atardecer y noche
+    let theme = place(r.place).theme
+    let set: u64 = [1u64, 1, 2, 3, 1, 3][theme]
+    for i in 0..16 {
+        s.pal[i] = r.data[14][set * 16 + i]
+        s.pal[16 + i] = r.data[13][16 + i]
+    }
+    if theme == 1 {
+        // nieve: pasto blanco, cielo palido y ruta oscura
+        s.pal[0] = 0x30
+        s.pal[1] = 0x31
+        s.pal[2] = 0x11
+        s.pal[3] = 0x30
+        s.pal[5] = 0x00
+        s.pal[6] = 0x30
+        s.pal[7] = 0x16
+    }
+    if theme == 3 {
+        s.pal[0] = 0x0B
+        s.pal[5] = 0x00
+    }
+    if theme >= 4 {
+        // ciudad: vereda en lugar de pasto, y las montanas quedan detras de los edificios
+        s.pal[0] = if theme == 4 { 0x10 } else { 0x0C }
+        s.pal[2] = if theme == 4 { 0x11 } else { 0x01 }
+        s.pal[5] = 0x00
+        s.pal[6] = 0x30
+    }
+    s.spr_bank = CHR_RACE + 1
+    s.bg_bank = CHR_RACE
+    // desplazamiento y tabla de cada tramo
+    let shift = r.px + (r.px >> 2)
+    let sum: u64 = 0
+    let bend = std.num.min(if r.curve < 0 { -r.curve } else { r.curve }, 15).to_u64()
+    let xs: Vec<u64> = Vec.filled(SEGMENTS, 0)
+    let table: Vec<u64> = Vec.filled(SEGMENTS, 0)
+    for i in 0..SEGMENTS {
+        sum = (sum + (shift + 0x10000).to_u64()) & 0xFFFF
+        let c = r.data[3][bend * SEGMENTS + i].to_u64()
+        let hi = sum >> 8
+        xs[i] = (if r.curve >= 0 { hi + 256 - c } else { hi + c }) & 255
+        table[i] = ((r.data[4][i].to_u64() + r.cam) >> 7) & 1
+    }
+    let horizon = r.hill >> 8
+    for y in 0..128 {
+        let ty = y / 8
+        for col in 0..W {
+            let at = (horizon + col) % 256
+            let tile = r.data[0][ty * 32 + at / 8]
+            let c = s.bit(CHR_RACE, tile.to_u64(), at % 8, y % 8)
+            s.px[y * W + col] = s.pal[c]
+        }
+    }
+    let night = dark(theme)
+    let land = place(r.place).land
+    s.backdrop(land, theme, horizon, e.frame)
+    // el suelo de cada fondo: arena en la playa y en el canon
+    if theme == 0 && land == 0 { s.pal[0] = 0x37 }
+    if theme == 2 && land == 0 { s.pal[0] = 0x27 }
+    if theme == 0 && land == 2 { s.pal[0] = 0x27 }
+    // la bateria, por instrumento: bombo, caja, hats y percusion (6 = acaba de sonar)
+    let beats: Vec<u64> = [
+        e.leds[0]
+        std.num.max(e.leds[1], e.leds[4])
+        std.num.max(e.leds[2], e.leds[3])
+        std.num.max(std.num.max(e.leds[5], e.leds[6]), std.num.max(e.leds[7], e.leds[11]))
+    ]
+    if theme >= 4 { s.skyline(horizon, night, beats) }
+    // centro del auto, para que sus faros alumbren la ruta
+    let mine = 128 + r.px - xs[CAR_Y / 2].to_i64()
+    let lamps = if night { ((mine + 512).to_u64() & 255).to_i64() } else { -1000i64 }
+    s.road(r, xs, table, lamps)
+    s.trees(r, xs, beats)
+    if night { s.edge_lights(r, xs, beats) }
+    // tablero: tiempo, etapa, velocidad y puntaje
+    s.sprite(24, 16, 11, 0)
+    s.digits(32, 16, r.time, 2)
+    if r.stage < 10 {
+        s.sprite(96, 16, 12, 0)
+        s.digits(104, 16, r.stage, 1)
+    } else {
+        s.digits(96, 16, r.stage, 2)
+    }
+    s.digits(200, 16, r.speed * 3, 3)
+    s.digits(184, 28, r.score * 10, 6)
+    // antes de la bifurcacion, que hay de cada lado; despues, donde se esta
+    let here = place(r.place)
+    if r.dist < 220 {
+        let l = "< ${place_name(here.left)}"
+        let right = "${place_name(here.right)} >"
+        s.label(8, 48, l, if r.px < 0 { 0x28u8 } else { 0x30u8 })
+        s.label(248 - right.len() * 8, 62, right, if r.px < 0 { 0x30u8 } else { 0x28u8 })
+    } else if r.dist > 400 || r.stage == 1 && r.dist > 420 {
+        let name = place_name(r.place)
+        s.label(128 - name.len() * 4, 48, name, 0x30)
+    }
+    let beat: u64 = if e.play != 0 && e.vis_step & 3 == 0 { 4 } else { 0 }
+    for k in 0..OBJECTS {
+        let o = r.objects[OBJECTS - 1 - k]
+        if o.kind != 0 && o.y < 104 { s.race_object(r, o, xs, beat) }
+    }
+    s.sprites()
+    if r.safe & 4 == 0 {
+        // de noche, un neon bajo el auto que se prende con el bombo
+        if night && beats[0] > 0 {
+            let neon = [0x2Cu8, 0x24, 0x2A, 0x28][(e.vis_step / 4) % 4]
+            let grow = beats[0].to_i64()
+            for k in 0..3 { s.band(mine - 22 - grow + k.to_i64() * 3, 217 + k.to_i64(), 44 + grow * 2 - k.to_i64() * 6, neon) }
+        }
+        s.supercar(mine, 196, u.pad & B_B != 0)
+    }
+    if theme == 1 { s.snow(e.frame) }
+    if night {
+        // colas rojas del que va adelante, faros del que viene, y las del auto propio
+        for o in r.objects {
+            if o.kind < RIVAL || o.y >= 104 { continue }
+            let (x, y, half) = s.object_spot(r, o, xs)
+            if x < 20 || x >= 236 { continue }
+            let size = std.num.max(half / 4, 1) + if beats[1] > 2 { 1i64 } else { 0i64 }
+            let core: u8 = if o.oncoming { 0x30 } else { 0x16 }
+            let halo: u8 = if o.oncoming { 0x28 } else { 0x06 }
+            s.glow(x - half * 2 / 3, y.to_i64(), size, core, halo)
+            s.glow(x + half * 2 / 3, y.to_i64(), size, core, halo)
+        }
+        if r.safe & 4 == 0 {
+            // el resplandor de las luces traseras sobre la ruta
+            let size: i64 = if beats[0] > 2 { 4 } else { 2 }
+            s.glow(mine - 14, 210, size, 0x26, 0x16)
+            s.glow(mine + 14, 210, size, 0x26, 0x16)
+        }
+    }
+    // luces encima: faros del que viene de frente, guino del que se va a dar vuelta
+    for o in r.objects {
+        if o.kind < RIVAL || o.y >= 104 { continue }
+        let (x, y, half) = s.object_spot(r, o, xs)
+        if x < 20 || x >= 236 { continue }
+        let w = std.num.max(half / 6, 1).to_u64()
+        if o.turn > 0 && o.turn & 8 != 0 {
+            s.rect((x - half).to_u64(), y, w * 2, w, 0x28)
+            s.rect((x + half).to_u64(), y, w * 2, w, 0x28)
+        } else if o.oncoming {
+            s.rect((x - half / 2).to_u64(), y, w, w, 0x30)
+            s.rect((x + half / 2).to_u64(), y, w, w, 0x30)
+        }
+    }
+}
+
+/// La ruta: pasto, cordon, asfalto y las lineas de los carriles.
+priv fn Screen.road(mut s: Screen, r: Race, xs: Vec<u64>, table: Vec<u64>, lamps: i64) {
+    let grass = s.pal[0]
+    let asphalt = s.pal[5]
+    let white = s.pal[6]
+    let red = s.pal[7]
+    // en la costa, del lado izquierdo esta el mar
+    let theme = place(r.place).theme
+    let beach = place(r.place).land == 0 && (theme == 0 || theme == 2)
+    let water: u8 = if theme == 0 { 0x11 } else { 0x04 }
+    let foam: u8 = if theme == 0 { 0x30 } else { 0x27 }
+    // en la nieve el cordon no puede ser blanco
+    let second: u8 = if theme == 1 { 0x11 } else { white }
+    for yy in 0..H - 128 {
+        let i = std.num.min(yy / 2, SEGMENTS - 1)
+        let (n, half) = r.road(65000.0 / (yy.to_f64() + 8.5) / 256.0)
+        let w = (6.0 + 0.72 * yy.to_f64()) * half / 68.0
+        let shift = xs[i]
+        let center = 128.0 - (if shift < 128 { shift.to_f64() } else { shift.to_f64() - 256.0 })
+        let stripe = table[i] == 0
+        // cerca del horizonte las lineas de los carriles son continuas; el cordon alterna de a 3 puntos,
+        // porque ahi las franjas por distancia serian mas finas que un punto
+        let far = yy < 26
+        let curb = if far { (yy / 3 + (r.cam >> 7)) & 1 == 0 } else { stripe }
+        let kerb = w + std.f64.max(2.0, w * 0.10)
+        let thin = std.f64.max(0.6, w * 0.02)
+        let apart = r.split(65000.0 / (yy.to_f64() + 8.5) / 256.0) * w * 1.3
+        for col in 0..W {
+            let from = col.to_f64() + 0.5 - center
+            // con la ruta abierta, cada lado se mide desde el centro de su ramal
+            let dx = if from < 0.0 { from + apart } else { from - apart }
+            let d = std.f64.max(dx, -dx)
+            let color = if d < w {
+                // distancia a la division de carriles mas cercana
+                let lane = (dx + w) * n.to_f64() / (2.0 * w)
+                let line = std.f64.floor(lane + 0.5)
+                let off = (lane - line) * 2.0 * w / n.to_f64()
+                if line >= 1.0 && line < n.to_f64() && (far || stripe) && std.f64.max(off, -off) < thin { white } else { asphalt }
+            } else if d < kerb {
+                if curb { red } else { second }
+            } else if beach && from < 0.0 && dx < -(w * 1.7) {
+                if dx > -(w * 1.7) - 2.0 || (yy + col / 7 + r.cam / 900) % 13 == 0 && col % 3 != 0 { foam } else { water }
+            } else {
+                grass
+            }
+            // el haz de los faros: se abre desde el auto hacia adelante
+            let beam = lamps >= 0 && yy >= 22 && yy < 68 && color == asphalt && {
+                let from = col.to_i64() - lamps
+                std.num.max(from, -from) < (16 + (68 - yy) / 3).to_i64()
+            }
+            s.px[(128 + yy) * W + col] = if beam && (yy > 40 || (col + yy) & 1 == 0) { 0x10 } else { color }
+        }
+    }
+}
+
+/// Los arboles a los dos lados, de lejos a cerca. Su lugar depende solo de la posicion en la pista.
+priv fn Screen.trees(mut s: Screen, r: Race, xs: Vec<u64>, beats: Vec<u64>) {
+    let theme = place(r.place).theme
+    let land = place(r.place).land
+    let city = theme >= 4
+    let night = dark(theme)
+    let gap = if city { 2.4 } else { tree_spacing(r.stage) }
+    let at = r.position()
+    let first = std.f64.floor((at + 0.5) / gap).to_u64() + 1
+    let k = std.f64.floor((at + 28.0) / gap).to_u64()
+    while k >= first {
+        let rel = k.to_f64() * gap - at
+        let y = 65000.0 / (rel * 256.0) - 8.0
+        k -= 1
+        if y < 1.0 || y > 150.0 { continue }
+        let line = std.num.min(y.to_u64() / 2, SEGMENTS - 1)
+        let shift = xs[line]
+        let center = 128.0 - (if shift < 128 { shift.to_f64() } else { shift.to_f64() - 256.0 })
+        let (_, half) = r.road(rel)
+        let width = (6.0 + 0.72 * y) * half / 68.0 * (1.0 + 1.3 * r.split(rel))
+        let scale = (y + 8.0) / 92.0
+        for side in 0..2 {
+            if land == 0 && (theme == 0 || theme == 2) && side == 0 { continue }
+            let h = tree_hash((k + 1) * 2 + side)
+            let toward: i64 = if side == 0 { 1 } else { -1 }
+            if city {
+                // edificios pegados a la vereda y, cada tanto, un farol junto a la ruta
+                let edge = center - toward.to_f64() * (width + scale * 46.0)
+                let wide = std.f64.round(scale * (44.0 + ((h >> 8) % 40).to_f64())).to_i64()
+                let tall = std.f64.round(scale * (52.0 + ((h >> 16) % 90).to_f64())).to_i64()
+                let left = std.f64.round(edge).to_i64() - if side == 0 { wide } else { 0i64 }
+                s.building(left, 128 + std.f64.round(y).to_i64(), wide, tall, h >> 24, night, flash_of(beats, h >> 32))
+                if (k + side) % 2 == 0 {
+                    let post = center - toward.to_f64() * (width + scale * 20.0)
+                    s.lamp(std.f64.round(post).to_i64(), 128 + std.f64.round(y).to_i64(), std.f64.round(scale * 70.0).to_i64(), toward, night)
+                    // con la caja el farol destella
+                    if night && beats[1] > 2 {
+                        let tall = std.f64.round(scale * 70.0).to_i64()
+                        s.glow(std.f64.round(post + toward.to_f64() * scale * 11.0).to_i64(), 128 + std.f64.round(y).to_i64() - tall, std.f64.round(scale * 5.0).to_i64(), 0x30, 0x38)
+                    }
+                }
+                continue
+            }
+            // algunos lugares quedan vacios; con las etapas, menos
+            if (h >> 8) % 10 < 3 - std.num.min(r.stage - 1, 3) { continue }
+            let kind = if land == 0 && theme == 0 {
+                tree_kind(2, h)
+            } else if land == 2 && theme == 0 {
+                if h & 3 == 3 { 4u64 } else { 3u64 }
+            } else {
+                tree_kind(theme, h)
+            }
+            let away = width + scale * (22.0 + ((h >> 16) % 48).to_f64())
+            let x = center + if side == 0 { -away } else { away }
+            let size = [52.0f64, 48.0, 58.0, 32.0, 14.0, 52.0, 42.0][kind]
+            let tall = scale * size * (0.8 + ((h >> 24) % 40).to_f64() / 100.0)
+            s.tree(kind, std.f64.round(x).to_i64(), 128 + std.f64.round(y).to_i64(), std.f64.round(tall).to_i64(), night)
+        }
+    }
+}
+
+/// Balizas a los dos lados de la ruta: con el bombo se prenden todas, con los hats van alternadas y
+/// con la caja se ponen blancas.
+priv fn Screen.edge_lights(mut s: Screen, r: Race, xs: Vec<u64>, beats: Vec<u64>) {
+    let gap = 1.6
+    let at = r.position()
+    let first = std.f64.floor((at + 0.5) / gap).to_u64() + 1
+    let k = std.f64.floor((at + 26.0) / gap).to_u64()
+    while k >= first {
+        let y = 65000.0 / ((k.to_f64() * gap - at) * 256.0) - 8.0
+        let rel = k.to_f64() * gap - at
+        let turn = k
+        k -= 1
+        if y < 2.0 || y > 92.0 { continue }
+        let line = std.num.min(y.to_u64() / 2, SEGMENTS - 1)
+        let shift = xs[line]
+        let center = 128.0 - (if shift < 128 { shift.to_f64() } else { shift.to_f64() - 256.0 })
+        let (_, half) = r.road(rel)
+        let width = (6.0 + 0.72 * y) * half / 68.0 * (1.0 + 1.3 * r.split(rel))
+        let scale = (y + 8.0) / 92.0
+        let on = beats[0] > 2 || beats[2] > 2 && (turn + e_odd(beats)) & 1 == 0
+        let size = std.f64.round(scale * if on { 4.0 } else { 2.0 }).to_i64()
+        for side in 0..2 {
+            let away = width * 1.1 + 2.0 + scale * 5.0
+            let x = std.f64.round(center + if side == 0 { -away } else { away }).to_i64()
+            let foot = 128 + std.f64.round(y).to_i64()
+            let tall = std.f64.round(scale * 9.0).to_i64()
+            for d in 0..tall.to_u64() { s.band(x, foot - d.to_i64(), 1, 0x00) }
+            let color: u8 = if beats[1] > 2 { 0x30 } else if side == 0 { 0x2C } else { 0x24 }
+            let halo: u8 = if side == 0 { 0x1C } else { 0x14 }
+            s.glow(x, foot - tall, size, if on { color } else { halo }, halo)
+        }
+    }
+}
+
+priv fn e_odd(beats: Vec<u64>) -> u64 { if beats[2] > 4 { 1 } else { 0 } }
+
+/// Copos que caen, sobre todo lo demas.
+priv fn Screen.snow(mut s: Screen, frame: u64) {
+    for i in 0..70 {
+        let h = tree_hash(i + 5000)
+        let y = ((h >> 16) % 240 + frame * (1 + i % 3) / 2) % 240
+        let x = (h % 256 + (frame / 8 + y / 12) % 4) % 256
+        s.px[y * W + x] = if i % 3 == 0 { 0x10 } else { 0x30 }
+    }
+}
+
+/// Donde cae un objeto en la pantalla: centro, altura de las luces y medio ancho del dibujo.
+priv fn Screen.object_spot(s: Screen, r: Race, o: Obj, xs: Vec<u64>) -> (i64, u64, i64) {
+    let line = std.num.min(o.y / 2, SEGMENTS - 1)
+    let shift = xs[line]
+    let scroll = if shift < 128 { shift.to_i64() } else { shift.to_i64() - 256 }
+    let (_, half) = r.road(65000.0 / (o.y.to_f64() + 8.0) / 256.0)
+    let width = (6.0 + 0.72 * o.y.to_f64()) * half / 68.0
+    let apart = std.f64.round(r.split(65000.0 / (o.y.to_f64() + 8.0) / 256.0) * width * 1.3).to_i64()
+    let x = 128 + o.lane * std.f64.round(width).to_i64() / 1000 - scroll + if o.lane < 0 { -apart } else { apart }
+    let big: u64 = if o.y < 14 { 0 } else if o.y < 34 { 1 } else if o.y < 62 { 2 } else { 3 }
+    (x, 127 + o.y - [3u64, 5, 9, 12][big], [3i64, 6, 7, 11][big])
+}
+
+priv fn Screen.digits(mut s: Screen, x: u64, y: u64, v: u64, n: u64) {
+    let t = dec(v, n)
+    for i in 0..n { s.sprite(x + i * 8, y, t.byte(i).to_u64() - 47, 0) }
+}
+
+priv fn Screen.race_object(mut s: Screen, r: Race, o: Obj, xs: Vec<u64>, beat: u64) {
+    // tamano segun la distancia
+    let size: u64 = if o.y < 14 { 0 } else if o.y < 34 { 1 } else if o.y < 62 { 2 } else { 3 }
+    let class = [0u64, 0, 0, 4, 8, 12, 8][o.kind - 1]
+    if class == 12 { class += beat }
+    let i = class + size
+    let (x, _, _) = s.object_spot(r, o, xs)
+    if x < 12 || x >= 244 { return }
+    let left = x - r.data[11][i].to_u64().to_i64()
+    let top = 127 + o.y.to_i64() - r.data[12][i].to_u64().to_i64()
+    let pal = [2u64, 3, 1, 2, 1, 0, 2][o.kind - 1]
+    let tile = r.data[8][i].to_u64()
+    let cols = r.data[9][i].to_u64()
+    for row in 0..r.data[10][i].to_u64() {
+        for c in 0..cols {
+            s.sprite_at(left + c.to_i64() * 8, top + row.to_i64() * 8, tile, pal)
+            tile += 1
+        }
+    }
+}
+
+/// El auto propio, un deportivo bajo y ancho visto de atras: la mitad izquierda, la otra se espeja.
+priv fn Screen.supercar(mut s: Screen, center: i64, top: u64, braking: bool) {
+    let art = [
+        "               kkkkkkk"
+        "             kkyyyyyyy"
+        "            kybggggggg"
+        "           kybggggggwg"
+        "          kybgggggggwg"
+        "         kybggggggwggg"
+        "       kkyybbbbbbbbbbb"
+        "kkkkkkkkkkkkkkkkkkkkkk"
+        "kyyyyyyyyyyyyyyyyyyyyy"
+        " kkkkkbbbbbbbbbbbbbbbb"
+        "    kybbbbbbbbbbbbbbbb"
+        "  kybbbbbbbbbddddddddd"
+        " kybbbbbbbbbbbbbbbbbbb"
+        "kybbrrrrrrrrbkkkkkkkkk"
+        "kybrRRRRrrkkkkkkkkkkkk"
+        "kybbbbbrrbbbbbkyyyyyyy"
+        "kddddddddddddkkkkkkkkk"
+        "kkkkkkkkkkkkkkkkeeekkk"
+        "kttttttttkkkkkkeoooekk"
+        "kttttttttkkkkkkkeeekkk"
+        "kttttttttkdkkkdkkkdkkk"
+        " ttttttt  kkkkkkkkkkkk"
+    ]
+    for row in 0..22 {
+        let line = art[row].clone()
+        for i in 0..22 {
+            let color: u8 = match line.byte(i) {
+                'k' => 0x0F
+                'y' => 0x38
+                'b' => 0x28
+                'd' => 0x18
+                'g' => 0x0C
+                'w' => 0x31
+                'r' => 0x16
+                'R' => if braking { 0x30 } else { 0x26 }
+                't' => 0x0F
+                'e' => 0x10
+                'o' => 0x0F
+                _ => continue
+            }
+            for x in [center - 22 + i.to_i64(), center + 21 - i.to_i64()] {
+                if x >= 0 && x < W.to_i64() { s.px[(top + row) * W + x.to_u64()] = color }
+            }
+        }
+    }
+}
+
+/// Texto con sombra encima de la carrera, con las letras de la interfaz.
+priv fn Screen.label(mut s: Screen, x: u64, y: u64, t: str, color: u8) {
+    for k in 0..t.len() {
+        let tile = t.byte(k).to_u64() - 32
+        if tile == 0 { continue }
+        for j in 0..8 {
+            for b in 0..8 {
+                if s.bit(CHR_UI, tile, b, j) != 0 {
+                    let at = (y + j) * W + x + k * 8 + b
+                    s.px[at + W + 1] = 0x0F
+                    s.px[at] = color
+                }
+            }
+        }
+    }
+}

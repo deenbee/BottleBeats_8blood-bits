@@ -6,7 +6,7 @@
 #include <string.h>
 
 #define BLOCKS 4
-#define MAX_BLOCK 2048
+#define MAX_BLOCK 4096
 
 static HWAVEOUT dev;
 static HANDLE done;
@@ -16,7 +16,7 @@ static int next;
 
 /* 0 = bien; si no, el codigo de error de Windows. */
 uint32_t beats_audio_open(uint32_t rate) {
-    WAVEFORMATEX f = {WAVE_FORMAT_PCM, 1, rate, rate * 2, 2, 16, 0};
+    WAVEFORMATEX f = {WAVE_FORMAT_PCM, 2, rate, rate * 4, 4, 16, 0};
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!done) return GetLastError();
     MMRESULT r = waveOutOpen(&dev, WAVE_MAPPER, &f, (DWORD_PTR)done, 0, CALLBACK_EVENT);

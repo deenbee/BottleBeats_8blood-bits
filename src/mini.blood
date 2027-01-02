@@ -1,0 +1,900 @@
+/// Lo de Bottle Beats mini: Bottle Sequencer 1 y 2, las 4 pistas del tracker, los dos synths, 8 LFO y
+/// 4 envelope LFO. Suena sobre los mismos patrones y pasos que el motor de la consola.
+namespace beats
+
+pub const PSIZE: u64 = 1240
+const PATTERNS: u64 = 32
+/// Dentro de cada patron.
+pub const M_SQ1: u64 = 0        // 24 x 16: paso encendido
+pub const M_SQ2: u64 = 384      // 4 x 16: paso encendido
+pub const M_NOTE: u64 = 448     // 4 x 16: nota
+pub const M_TRK: u64 = 512      // 4 x 32 x [sample + 1, nota, volumen, paneo]
+pub const M_SYN: u64 = 1024     // 2 x 16 x [paso, nota, corte, resonancia, mod corte, mod resonancia]
+pub const M_LEN: u64 = 1216     // largo de SQ1, SQ2, synth 1, synth 2
+pub const M_RAND: u64 = 1220    // paso al azar de SQ2, synth 1, synth 2
+pub const M_ADSR: u64 = 1224    // 2 x [ataque ms, decay ms / 2, sustain %]
+
+/// Controles: se guardan como enteros y casi todos aceptan un LFO o un envelope.
+pub const P_TONE: u64 = 0       // 24
+pub const P_VOL: u64 = 24       // 24
+pub const P_PAN: u64 = 48       // 24
+pub const P_VOL2: u64 = 72      // 4
+pub const P_PAN2: u64 = 76      // 4
+pub const P_SYN: u64 = 80       // 2 x SYN_N
+pub const SYN_N: u64 = 20
+pub const P_LFO: u64 = 120      // 8 x [onda, velocidad, profundidad, centro]
+pub const P_ENV: u64 = 152      // 4 x [encendido, loop, suave, pasos]
+pub const P_TVOL: u64 = 168     // 4
+pub const P_TPAN: u64 = 172     // 4
+pub const NPARAM: u64 = 176
+/// 0 = sin modulacion, 1 a 8 = LFO, 9 a 12 = envelope.
+pub const NSOURCE: u64 = 13
+pub const ENV_COLS: u64 = 17
+pub const NO_POINT: u64 = 255
+
+const SBUFS: u64 = 16
+const DONE: u64 = 48
+const WETS: u64 = 40
+
+/// Una reverb por calcular: se saca con el audio bloqueado, se calcula afuera y se guarda.
+pub struct WetJob { pub key: str, pub dry: Vec<f64>, pub source: Vec<f64>, pub decay: u64, pub cut: u64 }
+const NVOICES: u64 = 64
+const SYN_RATE: f64 = 44100.0
+
+@derive(Copy)
+pub struct Def { lo: u64, hi: u64, def: u64 }
+
+priv fn d(lo: u64, hi: u64, def: u64) -> Def { Def { lo, hi, def } }
+
+pub fn pdef(i: u64) -> Def {
+    if i < P_VOL { return d(0, 35, 12) }
+    if i < P_PAN { return d(0, 100, 90) }
+    if i < P_VOL2 { return d(0, 200, 100) }
+    if i < P_PAN2 { return d(0, 100, 90) }
+    if i < P_SYN { return d(0, 200, 100) }
+    if i < P_LFO {
+        return match (i - P_SYN) % SYN_N {
+            0 => d(0, 2, 0)          // onda
+            1 => d(20, 1000, 20)     // pasa altos, Hz
+            2 => d(10, 220, 50)      // ataque, ms
+            3 => d(10, 300, 250)     // decay, ms
+            4 => d(1, 30, 10)        // sustain, %
+            5 => d(0, 100, 50)       // volumen
+            6 => d(0, 1, 0)          // chorus
+            7 => d(5, 500, 20)       // velocidad, Hz x 100
+            8 => d(1, 200, 10)       // profundidad, ms x 10
+            9 => d(0, 100, 50)       // mezcla
+            10 => d(0, 1, 0)         // delay
+            11 => d(0, 7, 3)         // tiempo, pasos - 1
+            12 => d(0, 15, 10)       // repeticiones - 1
+            13 => d(0, 100, 0)       // paneo al azar
+            14 => d(0, 100, 50)      // mezcla
+            15 => d(0, 1, 0)         // lo-fi
+            16 => d(1, 1000, 800)    // drive x 1000
+            17 => d(1, 100, 5)       // ruido de cinta x 1000
+            18 => d(0, 100, 50)      // tono
+            _ => d(0, 100, 50)       // mezcla
+        }
+    }
+    if i < P_ENV {
+        let v = (i - P_LFO) / 4
+        return match (i - P_LFO) % 4 {
+            0 => d(0, 3, v / 2)
+            1 => d(0, 300, 100)
+            _ => d(0, 100, 50)
+        }
+    }
+    if i < P_TVOL {
+        return match (i - P_ENV) % 4 {
+            0 => d(0, 1, 1)
+            1 => d(0, 1, 1)
+            2 => d(0, 1, 0)
+            _ => d(1, 16, 16)
+        }
+    }
+    if i < P_TPAN { return d(0, 100, 100) }
+    d(0, 200, 100)
+}
+
+/// `src`: sample (menor que 1000), 1000 + buffer de synth o 2000 + golpe ya procesado. `mono`: mezcla los dos lados (los ecos).
+@derive(Copy)
+struct MVoice {
+    src: u64 = 0, pos: f64 = 0.0, step: f64 = 1.0, gl: f32 = 0.0, gr: f32 = 0.0, wait: u64 = 0, chan: u64 = 255, mono: bool = false, on: bool = false, bus: u64 = 0
+}
+
+pub struct Mini {
+    pub data: Vec<u8> = []
+    pub par: Vec<u64> = []
+    pub mods: Vec<u8> = []
+    /// Puntos de los envelopes: 4 x 17 columnas, altura 0 a 15.
+    pub env: Vec<u8> = []
+    pub bank: u64 = 0
+    /// Samples cargados, estereo intercalado a 44100.
+    pub samples: Vec<Vec<i16>> = []
+    voices: Vec<MVoice> = Vec.filled(64, MVoice {})
+    vnext: u64 = 0
+    sbuf: Vec<Vec<f32>> = []
+    snext: u64 = 0
+    /// 28 canales x NCHP.
+    pub chp: Vec<u64> = []
+    /// Notas al azar de SQ2: 32 patrones x 4 canales x 16 pasos.
+    pub rnd: Vec<u8> = []
+    /// Sample propio de cada canal: indice + 1 en `samples`, o 0 si usa el del banco.
+    pub own: Vec<u64> = []
+    /// De donde salio: nombre de archivo, o "" si es del Drum Synth (y entonces `dsyn`) o del banco.
+    pub own_name: Vec<str> = []
+    /// Voz + 1 y 7 numeros del Drum Synth por canal.
+    pub dsyn: Vec<u64> = []
+    /// Cuantos samples vinieron de assets/mini.bin.
+    pub base_samples: u64 = 0
+    /// Hay un sonido propio elegido que falta armar o leer.
+    pub waiting: bool = false
+    /// Canal elegido en la pagina SOUND de BEATS 1 y de BEATS 2.
+    pub sel: Vec<u64> = []
+    /// Los .wav que se pueden elegir.
+    pub wavs: Vec<str> = []
+    /// Golpes procesados (reverb, lo-fi) ya calculados, con su clave.
+    done: Vec<Vec<f32>> = []
+    done_key: Vec<str> = []
+    dnext: u64 = 0
+    /// Partes mojadas de la reverb ya calculadas, y las que faltan (canal x 1000 + tono).
+    wets: Vec<Vec<f64>> = []
+    wet_key: Vec<str> = []
+    wnext: u64 = 0
+    wish: Vec<u64> = []
+    noise: Vec<f64> = []
+    /// Sin azar, para comparar con Python: sin ruido de cinta y sin temblor en la cuadrada analogica.
+    pub still: bool = false
+    npos: u64 = 0
+    phase: Vec<u64> = [0, 0]
+    /// Fase y ultimo valor al azar de cada LFO.
+    lph: Vec<f64> = Vec.filled(8, 0.0)
+    lrand: Vec<f64> = Vec.filled(8, 0.0)
+    /// Lo que vale cada fuente ahora, 0 a 1 (la 0 no se usa).
+    pub src: Vec<f64> = Vec.filled(13, 0.0)
+    epos: Vec<f64> = Vec.filled(4, 0.0)
+    rng: u64 = 0x2545
+    /// Pasos que sonaron desde que arranco.
+    count: u64 = 0
+    seen: u64 = 0
+    /// Vueltas del patron, para la segunda mitad del tracker.
+    passes: u64 = 0
+    /// Paso que suena de cada seccion: SQ1, SQ2, synth 1, synth 2, tracker.
+    pub at: Vec<u64> = [0, 0, 0, 0, 0]
+    pub live: bool = false
+}
+
+pub fn Mini.new() -> Mini fails { std.Malformed } {
+    let m = Mini {}
+    m.data = Vec.filled(PSIZE * PATTERNS, 0)
+    for p in 0..PATTERNS { m.clear_pattern(p) }
+    for i in 0..NPARAM {
+        m.par.push(pdef(i).def)
+        m.mods.push(0)
+    }
+    m.env = Vec.filled(4 * ENV_COLS, NO_POINT.to_u8())
+    for e in 0..4 {
+        // sube y baja
+        m.env[e * ENV_COLS] = 2
+        m.env[e * ENV_COLS + 5] = 13
+        m.env[e * ENV_COLS + 11] = 5
+        m.env[e * ENV_COLS + 16] = 2
+    }
+    m.noise = noise_table()?
+    for _i in 0..SBUFS { m.sbuf.push([]) }
+    for _i in 0..NCHP * NCH { m.chp.push(0) }
+    m.reset_channels()
+    m.rnd = Vec.filled(PATTERNS * 64, 0)
+    for _i in 0..NCH { m.own_name.push("") }
+    m.own = Vec.filled(NCH, 0)
+    m.sel = [0, 24]
+    m.dsyn = Vec.filled(NCH * 8, 0)
+    for _i in 0..DONE {
+        m.done.push([])
+        m.done_key.push("")
+    }
+    for _i in 0..WETS {
+        m.wets.push([])
+        m.wet_key.push("")
+    }
+    m
+}
+
+pub fn Mini.clear_pattern(mut m: Mini, p: u64) {
+    let base = p * PSIZE
+    if m.rnd.len() > 0 { for i in 0..64 { m.rnd[p * 64 + i] = 0 } }
+    for i in 0..PSIZE { m.data[base + i] = 0 }
+    for i in 0..64 { m.data[base + M_NOTE + i] = 12 }
+    for c in 0..128 {
+        let a = base + M_TRK + c * 4
+        m.data[a + 1] = 12
+        m.data[a + 2] = 90
+        m.data[a + 3] = 100
+    }
+    for s in 0..32 {
+        let a = base + M_SYN + s * 6
+        m.data[a + 1] = 24
+        m.data[a + 2] = 176
+    }
+    for i in 0..4 { m.data[base + M_LEN + i] = 16 }
+    for i in 0..2 {
+        m.data[base + M_ADSR + i * 3] = 50
+        m.data[base + M_ADSR + i * 3 + 1] = 125
+        m.data[base + M_ADSR + i * 3 + 2] = 10
+    }
+}
+
+/// Lee assets/mini.bin (tools/export_mini.py). Si no esta completo, queda sin samples.
+pub fn Mini.load_samples(mut m: Mini, bytes: Vec<u8>) {
+    if bytes.len() < 8 || bytes[0] != 0x42 { return }
+    let n = le32(bytes, 4)
+    let at: u64 = 8
+    for _i in 0..n {
+        if at + 4 > bytes.len() { return }
+        let frames = le32(bytes, at)
+        at += 4
+        if at + frames * 4 > bytes.len() { return }
+        let v: Vec<i16> = Vec.with_capacity(frames * 2)
+        for k in 0..frames * 2 {
+            let x = bytes[at + k * 2].to_u64() | (bytes[at + k * 2 + 1].to_u64() << 8)
+            v.push((if x < 32768 { x.to_i64() } else { x.to_i64() - 65536 }).to_i16())
+        }
+        at += frames * 4
+        m.samples.push(move v)
+    }
+    m.base_samples = m.samples.len()
+}
+
+pub fn Mini.reset_channels(mut m: Mini) {
+    for c in 0..NCH {
+        for k in 0..NCHP {
+            let (_lo, _hi, def, _big) = chdef(k)
+            m.chp[c * NCHP + k] = def
+        }
+    }
+}
+
+/// Pone `data` (estereo a 44100) como sample propio del canal.
+pub fn Mini.put_own(mut m: Mini, ch: u64, data: Vec<i16>) {
+    if m.own[ch] == 0 {
+        m.samples.push(data.clone())
+        m.own[ch] = m.samples.len()
+    } else {
+        m.samples[m.own[ch] - 1] = data.clone()
+    }
+    m.forget()
+}
+
+/// El canal vuelve al sample del banco. (El lugar del propio queda para la proxima.)
+pub fn Mini.clear_own(mut m: Mini, ch: u64) {
+    if m.own[ch] != 0 {
+        for k in 0..NVOICES {
+            if m.voices[k].src == m.own[ch] - 1 { m.voices[k].on = false }
+        }
+        m.samples[m.own[ch] - 1] = []
+    }
+    m.own_name[ch] = ""
+    for k in 0..8 { m.dsyn[ch * 8 + k] = 0 }
+    m.forget()
+}
+
+priv fn Mini.forget(mut m: Mini) {
+    for i in 0..DONE { m.done_key[i] = "" }
+    for i in 0..WETS { m.wet_key[i] = "" }
+}
+
+/// El sample que toca el canal `c`.
+priv fn Mini.channel_src(m: Mini, c: u64) -> u64 {
+    if m.own[c] != 0 && m.samples[m.own[c] - 1].len() >= 4 { return m.own[c] - 1 }
+    if c < 24 { m.sq1_sample(c) } else { sq2_sample(c - 24) }
+}
+
+priv fn Mini.wet_name(m: Mini, c: u64, src: u64, tone: u64) -> str { "$src $tone ${m.chp[c * NCHP + CH_DECAY]} ${m.chp[c * NCHP + CH_CUT]}" }
+
+priv fn Mini.wet_slot(m: Mini, key: str) -> u64 {
+    for i in 0..WETS { if m.wet_key[i] == key { return i } }
+    WETS
+}
+
+/// El sample con su tono (4 segundos como mucho) y el original, en f64.
+priv fn Mini.pitched(m: Mini, src: u64, tone: u64) -> (Vec<f64>, u64) {
+    let ratio = std.f64.pow(2.0, (tone.to_f64() - 12.0) / 12.0)
+    let len = m.samples[src].len() / 2
+    let frames = std.num.min(std.f64.ceil(len.to_f64() / ratio - 0.000001).to_u64(), 176400)
+    let dry: Vec<f64> = Vec.filled(frames * 2, 0.0)
+    for k in 0..frames {
+        let pos = std.f64.min(k.to_f64() * ratio, (len - 1).to_f64())
+        let i = pos.to_u64()
+        let t = pos - i.to_f64()
+        let j = std.num.min(i + 1, len - 1)
+        for side in 0..2 {
+            let a = m.samples[src][i * 2 + side].to_f64() / 32768.0
+            let b = m.samples[src][j * 2 + side].to_f64() / 32768.0
+            dry[k * 2 + side] = a + (b - a) * t
+        }
+    }
+    (dry, len)
+}
+
+/// La proxima reverb que hace falta: la de un golpe que sono sin ella, o la de un canal del patron `pat`.
+pub fn Mini.next_wet(mut m: Mini, pat: u64) -> Option<WetJob> {
+    let wants: Vec<u64> = []
+    for w in m.wish { wants.push(w) }
+    let base = (pat % PATTERNS) * PSIZE
+    for c in 0..NCH {
+        if m.chp[c * NCHP + CH_RVB] == 0 { continue }
+        if c < 24 {
+            wants.push(c * 1000 + m.val(P_TONE + c))
+        } else {
+            let ch = c - 24
+            for s in 0..16 {
+                if m.data[base + M_SQ2 + ch * 16 + s] != 0 { wants.push(c * 1000 + m.data[base + M_NOTE + ch * 16 + s].to_u64()) }
+            }
+        }
+    }
+    m.wish = []
+    for w in wants {
+        let c = w / 1000
+        let tone = w % 1000
+        let src = m.channel_src(c)
+        if src >= m.samples.len() || m.samples[src].len() < 4 { continue }
+        let key = m.wet_name(c, src, tone)
+        if m.wet_slot(key) != WETS { continue }
+        let (dry, len) = m.pitched(src, tone)
+        let source = [m.samples[src][k].to_f64() / 32768.0 for k in 0..std.num.min(len, 176400) * 2]
+        return .Some(WetJob { key: key.clone(), dry, source, decay: m.chp[c * NCHP + CH_DECAY], cut: m.chp[c * NCHP + CH_CUT] })
+    }
+    .None
+}
+
+pub fn Mini.put_wet(mut m: Mini, key: str, wet: Vec<f64>) {
+    m.wets[m.wnext] = wet.clone()
+    m.wet_key[m.wnext] = key.clone()
+    m.wnext = (m.wnext + 1) % WETS
+}
+
+/// Todo lo de los canales como de fabrica, y sin notas al azar.
+pub fn Mini.reset_extra(mut m: Mini) {
+    m.reset_channels()
+    for i in 0..m.rnd.len() { m.rnd[i] = 0 }
+    for c in 0..NCH { m.clear_own(c) }
+}
+
+/// Hay algun canal en solo.
+pub fn Mini.any_solo(m: Mini) -> bool {
+    for c in 0..NCH { if m.chp[c * NCHP + CH_SOLO] != 0 { return true } }
+    false
+}
+
+priv fn le32(b: Vec<u8>, at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+}
+
+/// Fila `i` de SQ1 en el banco elegido; las 4 de SQ2 y las del tracker son las comunes.
+/// Los bancos de SQ1: 808, 909 y C64 del mini, y los de SNES y Master System (van despues de los 88).
+pub const NBANKS: u64 = 5
+
+pub fn mini_bank_name(b: u64) -> str {
+    match b {
+        1 => "909"
+        2 => "C64"
+        3 => "SNES"
+        4 => "SMS"
+        _ => "808"
+    }
+}
+
+pub fn Mini.sq1_sample(m: Mini, i: u64) -> u64 { if m.bank < 3 { m.bank * 24 + i } else { 88 + (m.bank - 3) * 24 + i } }
+pub fn sq2_sample(ch: u64) -> u64 { 72 + ch }
+pub fn trk_sample(n: u64) -> u64 { 76 + n }
+
+// --- controles ------------------------------------------------
+
+/// El valor de un control ahora: el suyo, o el que le pone su LFO.
+pub fn Mini.val(m: Mini, i: u64) -> u64 {
+    let s = m.mods[i].to_u64()
+    if s == 0 { return m.par[i] }
+    let def = pdef(i)
+    def.lo + std.f64.round(m.src[s] * (def.hi - def.lo).to_f64()).to_u64()
+}
+
+priv fn Mini.random(mut m: Mini) -> u64 {
+    m.rng = (m.rng * 75 + 74) % 65537
+    m.rng
+}
+
+priv fn Mini.unit(mut m: Mini) -> f64 { if m.still { 0.5 } else { m.random().to_f64() / 65537.0 } }
+
+/// Avanza LFOs y envelopes `dt` segundos. `step_secs`: lo que dura un paso.
+pub fn Mini.modulate(mut m: Mini, dt: f64, step_secs: f64) {
+    for k in 0..8 {
+        let base = P_LFO + k * 4
+        let rate = m.par[base + 1].to_f64() / 100.0
+        m.lph[k] += dt * rate
+        let wrapped = m.lph[k] >= 1.0
+        if wrapped {
+            m.lph[k] -= std.f64.floor(m.lph[k])
+            m.lrand[k] = m.unit() * 2.0 - 1.0
+        }
+        let raw = lfo_shape(m.par[base], m.lph[k], m.lrand[k])
+        let depth = m.par[base + 2].to_f64() / 100.0
+        let center = m.par[base + 3].to_f64() / 100.0
+        m.src[1 + k] = std.f64.max(0.0, std.f64.min(1.0, center + raw * depth / 2.0))
+    }
+    for k in 0..4 {
+        let base = P_ENV + k * 4
+        if m.par[base] == 0 {
+            m.epos[k] = 0.0
+            continue
+        }
+        m.epos[k] += dt / (step_secs * m.par[base + 3].to_f64())
+        if m.epos[k] >= 1.0 {
+            m.epos[k] = if m.par[base + 1] != 0 { m.epos[k] - std.f64.floor(m.epos[k]) } else { 1.0 }
+        }
+        m.src[9 + k] = m.env_at(k, m.epos[k])
+    }
+}
+
+pub fn lfo_shape(wave: u64, phase: f64, held: f64) -> f64 {
+    match wave {
+        0 => std.f64.sin(6.283185307179586 * phase)
+        1 => if phase < 0.5 { 1.0 } else { -1.0 }
+        2 => 2.0 * std.f64.max(2.0 * phase - 1.0, 1.0 - 2.0 * phase) - 1.0
+        _ => held
+    }
+}
+
+/// La curva del envelope `k` en 0 a 1: recta (o suave) entre sus puntos.
+pub fn Mini.env_at(m: Mini, k: u64, at: f64) -> f64 {
+    let x = std.f64.max(0.0, std.f64.min(at, 1.0)) * (ENV_COLS - 1).to_f64()
+    let left_x = 0.0
+    let left_y = 0.0
+    let have = false
+    for c in 0..ENV_COLS {
+        let y = m.env[k * ENV_COLS + c].to_u64()
+        if y == NO_POINT { continue }
+        let px = c.to_f64()
+        let py = y.to_f64() / 15.0
+        if px >= x {
+            if !have || px == left_x { return py }
+            let t = (x - left_x) / (px - left_x)
+            if m.par[P_ENV + k * 4 + 2] != 0 { t = (1.0 - std.f64.cos(3.141592653589793 * t)) / 2.0 }
+            return left_y + t * (py - left_y)
+        }
+        left_x = px
+        left_y = py
+        have = true
+    }
+    left_y
+}
+
+// --- secuencia ------------------------------------------------
+
+pub fn Mini.stop(mut m: Mini) {
+    m.count = 0
+    m.live = false
+}
+
+/// El motor paso al paso `step` del patron `pat`.
+pub fn Mini.tick(mut m: Mini, pat: u64, step: u64, bpm: u64) {
+    if !m.live {
+        m.live = true
+        m.count = 0
+        m.passes = 0
+        for k in 0..4 { m.epos[k] = 0.0 }
+    }
+    let n = m.count
+    m.count += 1
+    let base = (pat % PATTERNS) * PSIZE
+    // los envelopes arrancan de nuevo cada tantos pasos
+    for k in 0..4 {
+        if n % m.par[P_ENV + k * 4 + 3] == 0 { m.epos[k] = 0.0 }
+    }
+    // SQ1
+    let len = m.data[base + M_LEN].to_u64()
+    let s = if len == 16 { step % 16 } else { n % len }
+    m.at[0] = s
+    for ch in 0..24 {
+        if m.data[base + M_SQ1 + ch * 16 + s] != 0 { m.hit_sq1(ch) }
+    }
+    // SQ2
+    let len = m.data[base + M_LEN + 1].to_u64()
+    let s = if m.data[base + M_RAND] != 0 { m.random() % len } else if len == 16 { step % 16 } else { n % len }
+    m.at[1] = s
+    for ch in 0..4 {
+        if m.data[base + M_SQ2 + ch * 16 + s] != 0 {
+            // con la nota al azar sale una de las dos octavas de arriba, como en el original
+            let note = if m.rnd[(pat % PATTERNS) * 64 + ch * 16 + s] != 0 { 1 + m.random() % 24 } else { m.data[base + M_NOTE + ch * 16 + s].to_u64() }
+            m.hit_sq2(ch, note)
+        }
+    }
+    // synths
+    for i in 0..2 {
+        let len = m.data[base + M_LEN + 2 + i].to_u64()
+        let s = if m.data[base + M_RAND + 1 + i] != 0 { m.random() % len } else if len == 16 { step % 16 } else { n % len }
+        m.at[2 + i] = s
+        let a = base + M_SYN + (i * 16 + s) * 6
+        if m.data[a] != 0 { m.play_synth(i, a, bpm) }
+    }
+    // tracker: 32 pasos, la segunda mitad en la vuelta siguiente
+    if step == 0 && n > 0 { m.passes += 1 }
+    let s = step % 16 + if m.passes % 2 == 1 { 16 } else { 0 }
+    m.at[4] = s
+    for ch in 0..4 {
+        let a = base + M_TRK + (ch * 32 + s) * 4
+        if m.data[a] != 0 { m.hit_trk(ch, a) }
+    }
+}
+
+priv fn Mini.voice(mut m: Mini, v: MVoice) {
+    // libre, o si no hay, la que sigue
+    for k in 0..NVOICES {
+        let i = (m.vnext + k) % NVOICES
+        if !m.voices[i].on {
+            m.voices[i] = v
+            m.vnext = (i + 1) % NVOICES
+            return
+        }
+    }
+    m.voices[m.vnext] = v
+    m.vnext = (m.vnext + 1) % NVOICES
+}
+
+const GAIN: f32 = 0.12
+
+/// Un sample con su tono (0 a 35, 12 = original), volumen (0 a 100) y paneo (0 a 200, 100 = centro).
+priv fn Mini.hit(mut m: Mini, src: u64, tone: u64, vol: u64, pan: u64, chan: u64, bus: u64) {
+    if src >= m.samples.len() { return }
+    let ratio = std.f64.pow(2.0, (tone.to_f64() - 12.0) / 12.0)
+    let g = GAIN * vol.to_f32() / 100.0
+    let right = pan.to_f32() / 100.0
+    let gl = g * std.num.clamp(2.0f32 - right, 0.0f32, 1.0f32)
+    let gr = g * std.num.clamp(right, 0.0f32, 1.0f32)
+    m.voice(MVoice { src, step: ratio * SYN_RATE / RATE.to_f64(), gl, gr, chan, on: true, bus })
+}
+
+pub fn Mini.hit_sq1(mut m: Mini, ch: u64) {
+    m.hit_channel(ch, m.sq1_sample(ch), m.val(P_TONE + ch), m.val(P_VOL + ch), m.val(P_PAN + ch))
+}
+
+pub fn Mini.hit_sq2(mut m: Mini, ch: u64, note: u64) {
+    m.hit_channel(24 + ch, sq2_sample(ch), note, m.val(P_VOL2 + ch), m.val(P_PAN2 + ch))
+}
+
+/// Un golpe del canal `c` (0 a 23 SQ1, 24 a 27 SQ2): solo, sample propio, reverb y lo-fi.
+priv fn Mini.hit_channel(mut m: Mini, c: u64, bank_src: u64, tone: u64, vol: u64, pan: u64) {
+    let at = c * NCHP
+    if m.any_solo() && m.chp[at + CH_SOLO] == 0 { return }
+    let src = if m.own[c] != 0 { m.own[c] - 1 } else { bank_src }
+    let bus: u64 = if c < 24 { 0 } else { 1 }
+    if src >= m.samples.len() || m.samples[src].len() < 4 { return }
+    if m.chp[at + CH_RVB] == 0 && m.chp[at + CH_LOFI] == 0 {
+        m.hit(src, tone, vol, pan, 255, bus)
+        return
+    }
+    // la reverb se calcula fuera del audio: mientras no esta, el golpe sale sin ella
+    let wet = WETS
+    if m.chp[at + CH_RVB] != 0 {
+        wet = m.wet_slot(m.wet_name(c, src, tone))
+        if wet == WETS && m.wish.len() < 32 { m.wish.push(c * 1000 + tone) }
+    }
+    let key = "$c $src $tone $vol $pan $wet"
+    for k in 1..NCHP { key.push(" ${m.chp[at + k]}") }
+    let slot = DONE
+    for i in 0..DONE { if m.done_key[i] == key { slot = i } }
+    if slot == DONE {
+        slot = m.dnext
+        m.dnext = (slot + 1) % DONE
+        for k in 0..NVOICES {
+            if m.voices[k].src == 2000 + slot { m.voices[k].on = false }
+        }
+        m.done[slot] = m.process(src, c, tone, vol, pan, wet)
+        m.done_key[slot] = key.clone()
+    }
+    m.voice(MVoice { src: 2000 + slot, step: SYN_RATE / RATE.to_f64(), gl: GAIN, gr: GAIN, on: true, bus })
+}
+
+priv fn Mini.process(m: Mini, src: u64, c: u64, tone: u64, vol: u64, pan: u64, slot: u64) -> Vec<f32> {
+    let (dry, _len) = m.pitched(src, tone)
+    let none: Vec<f64> = []
+    let right = pan.to_f64() / 100.0
+    let g = vol.to_f64() / 100.0
+    let gl = g * std.f64.min(std.f64.max(2.0 - right, 0.0), 1.0)
+    let gr = g * std.f64.min(std.f64.max(right, 0.0), 1.0)
+    channel_render(dry, if slot < WETS { m.wets[slot].clone() } else { none }, m.chp, c * NCHP, gl, gr, m.noise, m.still)
+}
+
+/// Un golpe del canal `c` con su reverb calculada en el momento, para comparar con Python.
+pub fn Mini.one_hit(mut m: Mini, c: u64, tone: u64, vol: u64, pan: u64) -> Vec<f32> {
+    let src = m.channel_src(c)
+    let slot = WETS
+    if m.chp[c * NCHP + CH_RVB] != 0 {
+        let (dry, len) = m.pitched(src, tone)
+        let source = [m.samples[src][k].to_f64() / 32768.0 for k in 0..std.num.min(len, 176400) * 2]
+        slot = m.wnext
+        m.put_wet(m.wet_name(c, src, tone), channel_wet(dry, source, m.chp[c * NCHP + CH_DECAY], m.chp[c * NCHP + CH_CUT]))
+    }
+    m.process(src, c, tone, vol, pan, slot)
+}
+
+/// El paso del tracker en `a`. Cada pista toca una sola cosa a la vez.
+pub fn Mini.hit_trk(mut m: Mini, ch: u64, a: u64) {
+    for i in 0..NVOICES {
+        if m.voices[i].on && m.voices[i].chan == ch { m.voices[i].on = false }
+    }
+    let vol = m.data[a + 2].to_u64() * m.val(P_TVOL + ch) / 100
+    let pan = std.num.clamp(m.data[a + 3].to_u64().to_i64() + m.val(P_TPAN + ch).to_i64() - 100, 0, 200).to_u64()
+    m.hit(trk_sample(m.data[a].to_u64() - 1), m.data[a + 1].to_u64(), vol, pan, ch, 2)
+}
+
+// --- synth ----------------------------------------------------
+
+/// Frecuencia de la nota 0 a 59 (C1 a B5), redondeada como en Python.
+pub fn note_hz(n: u64) -> f64 {
+    let f = 440.0 * std.f64.pow(2.0, (n.to_f64() - 45.0) / 12.0)
+    std.f64.round(f * 100.0) / 100.0
+}
+
+/// El paso del synth `i` que empieza en `a`: calcula la nota y programa sus ecos.
+pub fn Mini.play_synth(mut m: Mini, i: u64, a: u64, bpm: u64) {
+    let base = P_SYN + i * SYN_N
+    let cm = m.data[a + 4].to_u64()
+    let rm = m.data[a + 5].to_u64()
+    let c = if cm == 0 { m.data[a + 2].to_f64() / 255.0 } else { m.src[cm] }
+    let r = if rm == 0 { m.data[a + 3].to_f64() / 255.0 } else { m.src[rm] }
+    let cutoff = 220.0 + c * 6780.0
+    let res = r * 0.95
+    let pat = a / PSIZE
+    let buf = m.synth_note(i, pat, m.data[a + 1].to_u64(), cutoff, res)
+    let at = m.snext
+    m.snext = (at + 1) % SBUFS
+    // si todavia suena ese buffer, se corta
+    for k in 0..NVOICES {
+        if m.voices[k].on && m.voices[k].src == 1000 + at { m.voices[k].on = false }
+    }
+    m.sbuf[at] = move buf
+    let step = SYN_RATE / RATE.to_f64()
+    m.voice(MVoice { src: 1000 + at, step, gl: GAIN / 0.7, gr: GAIN / 0.7, on: true, bus: 3 + i })
+    if m.val(base + 10) == 0 { return }
+    let mix = m.val(base + 14).to_f64() / 100.0
+    let interval = 15.0 / bpm.to_f64() * (m.val(base + 11) + 1).to_f64()
+    let feedback = 0.475 + mix * 0.15
+    let spread = m.val(base + 13).to_f64() / 100.0
+    let volume = mix
+    let offset = interval
+    for _k in 0..m.val(base + 12) + 1 {
+        if volume < 0.0001 { break }
+        let pan = (m.unit() * 2.0 - 1.0) * spread
+        let angle = (pan + 1.0) * 3.141592653589793 / 4.0
+        let gl = (std.f64.cos(angle) * volume).to_f32() * GAIN / 0.7
+        let gr = (std.f64.sin(angle) * volume).to_f32() * GAIN / 0.7
+        m.voice(MVoice { src: 1000 + at, step, gl, gr, wait: std.f64.round(offset * RATE.to_f64()).to_u64(), mono: true, on: true, bus: 3 + i })
+        volume *= feedback
+        offset += interval + (m.unit() * 2.0 - 1.0) * 0.015
+    }
+}
+
+/// La nota como la hace src/synth.py: oscilador, pasa altos, envolvente, filtro 303, chorus, lo-fi y
+/// volumen. Estereo intercalado a 44100, 0.25 s.
+pub fn Mini.synth_note(mut m: Mini, i: u64, pat: u64, note: u64, cutoff: f64, res: f64) -> Vec<f32> {
+    let base = P_SYN + i * SYN_N
+    let n: u64 = 11025
+    let freq = note_hz(note)
+    let wave = m.val(base)
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    let phase = m.phase[i]
+    if wave == 1 {
+        // cuadrada analogica: el ancho se mueve dentro de la nota y los bordes van suavizados
+        let jitter = (m.unit() * 2.0 - 1.0) * 0.0005
+        let sq: Vec<f64> = Vec.filled(n, 0.0)
+        for k in 0..n {
+            let t = (phase + k).to_f64() / SYN_RATE
+            let duty = 0.5 + (-0.002 + 0.004 * k.to_f64() / (n - 1).to_f64()) + jitter
+            let c = t * freq
+            sq[k] = if c - std.f64.floor(c) < duty { 0.5 } else { -0.5 }
+        }
+        // ventana de Hann de 5 puntos: [0, 0.25, 0.5, 0.25, 0]
+        for k in 0..n {
+            let a = if k > 0 { sq[k - 1] } else { 0.0 }
+            let b = if k + 1 < n { sq[k + 1] } else { 0.0 }
+            x[k] = 0.25 * a + 0.5 * sq[k] + 0.25 * b
+        }
+    } else {
+        for k in 0..n {
+            let t = (phase + k).to_f64() / SYN_RATE
+            if wave == 0 {
+                let c = t * freq
+                x[k] = 2.0 * (c - std.f64.floor(0.5 + c))
+            } else {
+                let s = std.f64.sin(6.283185307179586 * freq * t)
+                x[k] = if s > 0.0 { 1.0 } else if s < 0.0 { -1.0 } else { 0.0 }
+            }
+        }
+    }
+    m.phase[i] = (phase + n) % 44100
+    // pasa altos de Butterworth, orden 4
+    syn_highpass(mut x, m.val(base + 1).to_f64(), 0.541196100146197)
+    syn_highpass(mut x, m.val(base + 1).to_f64(), 1.3065629648763766)
+    // envolvente
+    // ataque, decay y sustain son de cada patron; un LFO puesto en el control manda
+    let env_at = pat * PSIZE + M_ADSR + i * 3
+    let att_ms = if m.mods[base + 2] != 0 { m.val(base + 2) } else { m.data[env_at].to_u64() }
+    let dec_ms = if m.mods[base + 3] != 0 { m.val(base + 3) } else { m.data[env_at + 1].to_u64() * 2 }
+    let sus = if m.mods[base + 4] != 0 { m.val(base + 4) } else { m.data[env_at + 2].to_u64() }
+    let decay = std.f64.min(dec_ms.to_f64() / 1000.0, 0.25)
+    let attack = std.f64.min(std.f64.min(att_ms.to_f64() / 1000.0, decay), 0.25)
+    let sustain = sus.to_f64() / 100.0
+    let env: Vec<f64> = Vec.filled(n, 1.0)
+    let na = std.num.max((attack * SYN_RATE).to_u64(), 1)
+    ramp(mut env, 0, na, 0.0, 1.0)
+    let nd = std.num.max((decay * SYN_RATE).to_u64(), 1)
+    let end = std.num.min(na + nd, n)
+    ramp(mut env, na, end, 1.0, sustain)
+    let release: f64 = 0.01
+    let nr = std.num.min((release * SYN_RATE).to_u64(), n)
+    if end < n - 1 {
+        for k in end..n - nr { env[k] = sustain }
+    }
+    ramp(mut env, n - nr, n, sustain, 0.0)
+    for k in 0..n { x[k] *= env[k] }
+    // filtro 303 (Chamberlin, salida pasa bajos)
+    let f = 2.0 * std.f64.sin(3.141592653589793 * cutoff / SYN_RATE)
+    let q = 1.0 - res
+    let y1 = 0.0
+    let y2 = 0.0
+    let b0 = f * f
+    let a1 = f * f + q * f - 2.0
+    let a2 = 1.0 - q * f
+    for k in 0..n {
+        let y = b0 * x[k] - a1 * y1 - a2 * y2
+        y2 = y1
+        y1 = y
+        x[k] = y
+    }
+    // chorus: el derecho lee el retardo al reves
+    let l: Vec<f64> = Vec.filled(n, 0.0)
+    let r: Vec<f64> = Vec.filled(n, 0.0)
+    let chorus = m.val(base + 6) != 0
+    let rate = m.val(base + 7).to_f64() / 100.0
+    let depth = m.val(base + 8).to_f64() / 10.0
+    let mix = m.val(base + 9).to_f64() / 100.0
+    let idx: Vec<u64> = Vec.filled(if chorus { n } else { 0 }, 0)
+    if chorus {
+        for k in 0..n {
+            let lag = (std.f64.sin(6.283185307179586 * rate * k.to_f64() / SYN_RATE) * depth / 1000.0 * SYN_RATE)
+            let whole = if lag >= 0.0 { lag.to_u64().to_i64() } else { -((0.0 - lag).to_u64().to_i64()) }
+            idx[k] = std.num.clamp(k.to_i64() - whole, 0, n.to_i64() - 1).to_u64()
+        }
+    }
+    for k in 0..n {
+        if chorus {
+            l[k] = (1.0 - mix) * x[k] + mix * (x[k] + 0.5 * x[idx[k]])
+            r[k] = (1.0 - mix) * x[k] + mix * (x[k] + 0.5 * x[idx[n - 1 - k]])
+        } else {
+            l[k] = x[k]
+            r[k] = x[k]
+        }
+    }
+    if m.val(base + 15) != 0 {
+        let drive = m.val(base + 16).to_f64() / 1000.0
+        let tape = m.val(base + 17).to_f64() / 1000.0
+        let tone = m.val(base + 18).to_f64() / 100.0
+        let wet = m.val(base + 19).to_f64() / 100.0
+        m.lofi(mut l, drive, tape, tone, wet)
+        m.lofi(mut r, drive, tape, tone, wet)
+    }
+    let gain = m.val(base + 5).to_f64() / 100.0 * 0.7
+    let out: Vec<f32> = Vec.with_capacity(n * 2)
+    for k in 0..n {
+        out.push(std.f64.max(-1.0, std.f64.min(1.0, l[k] * gain)).to_f32())
+        out.push(std.f64.max(-1.0, std.f64.min(1.0, r[k] * gain)).to_f32())
+    }
+    out
+}
+
+priv fn syn_highpass(mut x: Vec<f64>, hz: f64, q: f64) {
+    let w = 6.283185307179586 * hz / SYN_RATE
+    let cw = std.f64.cos(w)
+    let alpha = std.f64.sin(w) / (2.0 * q)
+    let a0 = 1.0 + alpha
+    let b0 = (1.0 + cw) / 2.0 / a0
+    let b1 = -(1.0 + cw) / a0
+    let a1 = -2.0 * cw / a0
+    let a2 = (1.0 - alpha) / a0
+    let x1 = 0.0
+    let x2 = 0.0
+    let y1 = 0.0
+    let y2 = 0.0
+    for k in 0..x.len() {
+        let v = x[k]
+        let y = b0 * v + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2
+        x2 = x1
+        x1 = v
+        y2 = y1
+        y1 = y
+        x[k] = y
+    }
+}
+
+/// Como np.linspace(from, to, b - a) sobre v[a..b].
+priv fn ramp(mut v: Vec<f64>, a: u64, b: u64, from: f64, to: f64) {
+    if b <= a { return }
+    let len = b - a
+    for k in 0..len {
+        v[a + k] = if len == 1 { from } else { from + (to - from) * k.to_f64() / (len - 1).to_f64() }
+    }
+}
+
+/// Drive, ruido de cinta, mezcla de graves y agudos, 8 bits y mezcla con la senal limpia.
+priv fn Mini.lofi(mut m: Mini, mut x: Vec<f64>, drive: f64, tape: f64, tone: f64, mix: f64) {
+    let lp = 0.0
+    for k in 0..x.len() {
+        let dry = x[k]
+        let e = std.f64.exp(2.0 * dry * (1.0 + drive * 5.0))
+        let hiss = if m.still { 0.0 } else { m.noise[m.npos] * tape }
+        let c = (e - 1.0) / (e + 1.0) + hiss
+        m.npos = (m.npos + 1) % m.noise.len()
+        lp = if k == 0 { c } else { 0.01 * c + 0.99 * lp }
+        let wet = (1.0 - tone) * lp + tone * (c - lp)
+        wet = std.f64.floor(wet * 255.0 + 0.5) / 255.0
+        wet = std.f64.max(-1.0, std.f64.min(1.0, wet))
+        x[k] = (1.0 - mix) * dry + mix * wet
+    }
+}
+
+// --- mezcla ---------------------------------------------------
+
+/// Suma `out.len() / 2` cuadros estereo a `out`.
+pub fn Mini.render(mut m: Mini, mut out: Vec<f32>, gains: [f32; 5]) {
+    let frames = out.len() / 2
+    for i in 0..NVOICES {
+        if !m.voices[i].on { continue }
+        let v = m.voices[i]
+        let level = gains[v.bus]
+        let synth = v.src >= 1000 && v.src < 2000
+        let ready = v.src >= 2000
+        let len = if synth { m.sbuf[v.src - 1000].len() / 2 } else if ready { m.done[v.src - 2000].len() / 2 } else { m.samples[v.src].len() / 2 }
+        let k: u64 = 0
+        if v.wait >= frames {
+            m.voices[i].wait = v.wait - frames
+            continue
+        }
+        k = v.wait
+        let pos = v.pos
+        while k < frames {
+            let at = pos.to_u64()
+            if at >= len {
+                v.on = false
+                break
+            }
+            let t = (pos - at.to_f64()).to_f32()
+            let next = if at + 1 < len { at + 1 } else { at }
+            let (l0, r0, l1, r1) = if synth {
+                let b = v.src - 1000
+                (m.sbuf[b][at * 2], m.sbuf[b][at * 2 + 1], m.sbuf[b][next * 2], m.sbuf[b][next * 2 + 1])
+            } else if ready {
+                let b = v.src - 2000
+                (m.done[b][at * 2], m.done[b][at * 2 + 1], m.done[b][next * 2], m.done[b][next * 2 + 1])
+            } else {
+                let s = v.src
+                (m.samples[s][at * 2].to_f32() / 32768.0, m.samples[s][at * 2 + 1].to_f32() / 32768.0
+                    m.samples[s][next * 2].to_f32() / 32768.0, m.samples[s][next * 2 + 1].to_f32() / 32768.0)
+            }
+            let left = l0 + (l1 - l0) * t
+            let right = r0 + (r1 - r0) * t
+            if v.mono {
+                let mid = (left + right) * 0.5
+                out[k * 2] += mid * v.gl * level
+                out[k * 2 + 1] += mid * v.gr * level
+            } else {
+                out[k * 2] += left * v.gl * level
+                out[k * 2 + 1] += right * v.gr * level
+            }
+            pos += v.step
+            k += 1
+        }
+        v.pos = pos
+        v.wait = 0
+        m.voices[i] = v
+    }
+}

@@ -1,0 +1,96 @@
+/// Pantalla de inicio: la botella vierte pads que se apilan. Dura unos 4 segundos;
+/// cualquier boton la salta. Portada de src/splash.asm de la NES.
+namespace beats
+
+const FRAMES: u64 = 220
+const STREAM: u64 = 40
+const POINTS: u64 = 120
+const PILE: u64 = 47
+
+pub struct Splash {
+    pub on: bool = true
+    t: u64 = 0
+    level: u64 = 0
+    p: u64 = 0
+    count: u64 = 0
+    wait: u64 = 58
+    out: bool = false
+    top: u64 = 216
+    /// Los datos del splash: paletas, mapa, y las tablas de los pads.
+    data: Vec<Vec<u8>> = []
+}
+
+priv fn Splash.load(mut s: Splash) fails { std.Malformed } {
+    let all = [
+        beats.nes.splash_pals(), beats.nes.splash_map(), beats.nes.splash_px(), beats.nes.splash_py()
+        beats.nes.splash_pt(), beats.nes.splash_dx(), beats.nes.splash_dc()
+        beats.nes.splash_llo(), beats.nes.splash_lhi(), beats.nes.splash_lt(), beats.nes.splash_ly()
+    ]
+    for h in all {
+        let v: Vec<u8> = []
+        v.push_hex_decoded(h)?
+        s.data.push(move v)
+    }
+}
+
+pub fn Splash.skip(mut s: Splash) { s.out = true }
+
+pub fn Splash.frame(mut s: Splash) {
+    if s.data.len() == 0 {
+        try { s.load()? } catch {
+            std.Malformed { .. } => { s.on = false }
+        }
+        if !s.on { return }
+    }
+    // un pad mas en la pila cada 3 cuadros
+    if s.wait > 0 { s.wait -= 1 }
+    if s.wait == 0 {
+        s.wait = 3
+        if s.count < PILE {
+            s.count += 1
+            s.top = s.data[10][s.count - 1].to_u64()
+        }
+    }
+    s.p = (s.p + 2) % POINTS
+    // brillo: un nivel cada 4 cuadros
+    s.t += 1
+    if s.t & 3 == 0 {
+        if !s.out {
+            if s.level < 3 { s.level += 1 }
+        } else if s.level > 0 {
+            s.level -= 1
+        } else {
+            s.on = false
+        }
+    }
+    if s.t >= FRAMES { s.out = true }
+}
+
+pub fn Screen.draw_splash(mut s: Screen, sp: Splash) {
+    if sp.data.len() == 0 {
+        for i in 0..s.px.len() { s.px[i] = 0x0F }
+        return
+    }
+    for i in 0..1024 { s.map[i] = sp.data[1][i] }
+    for i in 0..sp.count {
+        let at = sp.data[8][i].to_u64() * 256 + sp.data[7][i].to_u64() - 0x2000
+        s.map[at] = sp.data[9][i]
+    }
+    for i in 0..32 { s.pal[i] = sp.data[0][sp.level * 32 + i] }
+    s.bg_bank = CHR_SPLASH
+    s.spr_bank = CHR_SPLASH + 1
+    let point = sp.p
+    for k in 0..STREAM {
+        let lane = STREAM - 1 - k
+        // al principio salen de a uno
+        if sp.t < 128 && sp.t * 2 < point { point = (point + POINTS / STREAM) % POINTS; continue }
+        let y = sp.data[3][point].to_u64()
+        if y < sp.top {
+            let x = (sp.data[2][point].to_u64() + sp.data[5][lane].to_u64()) & 255
+            // el sprite de la NES se ve un punto mas abajo
+            s.sprite(x, y + 1, sp.data[4][point].to_u64(), sp.data[6][lane].to_u64())
+        }
+        point = (point + POINTS / STREAM) % POINTS
+    }
+    s.compose()
+}

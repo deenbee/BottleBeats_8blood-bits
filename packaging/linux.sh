@@ -23,6 +23,8 @@ app=build/AppDir
 rm -rf "$app"
 mkdir -p "$app/usr/bin" "$app/usr/lib"
 cp beats "$app/usr/bin/"
+mkdir -p "$app/usr/bin/assets"
+cp assets/mini.bin "$app/usr/bin/assets/"
 # lo que no trae cualquier escritorio; el resto (ALSA, Wayland, X11, fuentes, Vulkan) es del sistema
 cp /usr/local/lib/libwgpu_native.so "$app/usr/lib/"
 for l in $(ldd beats | awk '/libxkbcommon|libxcb-randr/ {print $3}'); do cp -L "$l" "$app/usr/lib/"; done
@@ -30,8 +32,8 @@ cp assets/bottlebeats.png "$app/bottlebeats.png"
 cat > "$app/bottlebeats.desktop" <<'D'
 [Desktop Entry]
 Type=Application
-Name=Bottle Beats 8blood-bits
-Comment=NES step sequencer
+Name=Bottle Beats - 8-Bit Chiptune Studio
+Comment=8-Bit Chiptune Studio - Made with Blood
 Exec=beats
 Icon=bottlebeats
 Categories=AudioVideo;Audio;Sequencer;
@@ -44,4 +46,4 @@ exec "$here/usr/bin/beats" "$@"
 R
 chmod +x "$app/AppRun"
 ldd "$app/usr/bin/beats"
-APPIMAGE_EXTRACT_AND_RUN=1 ARCH=$arch build/appimagetool --no-appstream "$app" "dist/BottleBeats-8blood-bits-$arch.AppImage"
+APPIMAGE_EXTRACT_AND_RUN=1 ARCH=$arch build/appimagetool --no-appstream "$app" "dist/BottleBeats-8-Bit-Chiptune-Studio-$arch.AppImage"

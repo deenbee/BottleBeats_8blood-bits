@@ -1,0 +1,475 @@
+/// Drum Synth de Bottle Beats mini (src/drum_synth.py): kick, snare y hats hechos solo con osciladores y ruido.
+/// El sonido se oye antes de enviarlo a una fila de bateria; la fila lo usa con cualquier banco y se guarda.
+namespace beats
+
+const VOICES: u64 = 3
+const PARAMS: u64 = 7
+/// Lugares del kit: las 16 filas de bateria y la prueba.
+pub const PREVIEW_SLOT: u64 = 16
+/// Kick, snare y hats del banco de bateria "Drum Synth".
+pub const BANK_SLOT: u64 = 17
+const NONE: u64 = 255
+
+pub struct DrumSynth {
+    pub voice: u64 = 0
+    pub lane: u64 = 0
+    preset: Vec<u64> = [0, 0, 0]
+    /// 7 numeros por voz.
+    params: Vec<f64> = []
+    /// Voz de cada fila (255 = banco) y sus 7 numeros.
+    assign: Vec<u64> = Vec.filled(16, 255)
+    assigned: Vec<f64> = Vec.filled(112, 0.0)
+    /// El sonido ya calculado de cada fila, y el de la prueba.
+    pub kit: Vec<Vec<f32>> = []
+    noise: Vec<f64> = []
+    /// Cambia cada vez que hay algo nuevo para guardar.
+    pub rev: u64 = 0
+}
+
+pub fn DrumSynth.new() -> DrumSynth fails { std.Malformed } {
+    let d = DrumSynth {}
+    d.noise = noise_table()?
+    for v in 0..VOICES {
+        let p = preset_params(v, 0)
+        for i in 0..PARAMS { d.params.push(p[i]) }
+    }
+    for _i in 0..20 { d.kit.push([]) }
+    for v in 0..VOICES { d.kit[BANK_SLOT + v] = d.sound(v, preset_params(v, 0)) }
+    d.audition()
+    d
+}
+
+pub fn voice_name(v: u64) -> str { if v == 0 { "KICK" } else if v == 1 { "SNARE" } else { "HATS" } }
+
+pub fn param_count(v: u64) -> u64 { if v == 2 { 6 } else { 7 } }
+
+fn param_name(v: u64, i: u64) -> str {
+    let names = match v {
+        0 => ["PITCH", "END", "SWEEP", "DECAY", "CLICK", "DRIVE", "LEVEL"]
+        1 => ["TONE", "BODY", "COLOR", "SNAP", "NOISE", "DRIVE", "LEVEL"]
+        _ => ["TUNE", "DECAY", "BRIGHT", "METAL", "DRIVE", "LEVEL", ""]
+    }
+    names[i].clone()
+}
+
+pub fn param_range(v: u64, i: u64) -> (f64, f64) {
+    let r = match v {
+        0 => [(50.0f64, 400.0f64), (25.0, 120.0), (0.005, 0.2), (0.04, 1.2), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0)]
+        1 => [(100.0f64, 400.0f64), (0.02, 0.4), (800.0, 9000.0), (0.03, 0.5), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0)]
+        _ => [(0.5f64, 2.0f64), (0.01, 0.8), (3000.0, 12000.0), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0)]
+    }
+    r[i]
+}
+
+fn preset_label(v: u64, k: u64) -> str {
+    let names = match v {
+        0 => ["808 LONG", "909 PUNCH", "TIGHT", "BOOM", "TECHNO"]
+        1 => ["808", "909", "TIGHT", "NOISE", "LO-FI"]
+        _ => ["CLOSED", "OPEN", "TICK", "METAL", "NOISE"]
+    }
+    names[k].clone()
+}
+
+fn preset_params(v: u64, k: u64) -> Vec<f64> {
+    let p = match v {
+        0 => [
+            [120.0f64, 45.0, 0.06, 0.60, 0.10, 0.10, 0.9]
+            [300.0, 55.0, 0.03, 0.25, 0.60, 0.35, 0.9]
+            [200.0, 60.0, 0.015, 0.12, 0.40, 0.20, 0.9]
+            [90.0, 38.0, 0.10, 1.00, 0.00, 0.50, 0.9]
+            [220.0, 50.0, 0.04, 0.35, 0.30, 0.65, 0.85]
+        ]
+        1 => [
+            [180.0f64, 0.12, 3000.0, 0.15, 0.55, 0.10, 0.85]
+            [220.0, 0.08, 5000.0, 0.20, 0.70, 0.20, 0.85]
+            [260.0, 0.05, 6000.0, 0.08, 0.60, 0.15, 0.85]
+            [200.0, 0.03, 4000.0, 0.30, 0.95, 0.00, 0.8]
+            [160.0, 0.15, 1800.0, 0.20, 0.50, 0.60, 0.8]
+        ]
+        _ => [
+            [1.0f64, 0.05, 8000.0, 0.6, 0.0, 0.7, 0.0]
+            [1.0, 0.45, 7500.0, 0.6, 0.0, 0.65, 0.0]
+            [1.3, 0.02, 11000.0, 0.2, 0.0, 0.7, 0.0]
+            [0.8, 0.25, 6000.0, 1.0, 0.3, 0.6, 0.0]
+            [1.0, 0.12, 9000.0, 0.0, 0.0, 0.7, 0.0]
+        ]
+    }
+    let out: Vec<f64> = []
+    for i in 0..PARAMS { out.push(p[k][i]) }
+    out
+}
+
+// --- sintesis -------------------------------------------------
+// Las mismas cuentas que src/drum_synth.py: a 44100 y con el ruido de numpy. Despues se pasa a 48000.
+
+const SYNTH_RATE: u64 = 44100
+
+/// El ruido de numpy (semilla 7): cada golpe lo usa desde el principio.
+fn noise_table() -> Vec<f64> fails { std.Malformed } {
+    let raw: Vec<u8> = []
+    raw.push_hex_decoded(beats.noise.normal())?
+    let out: Vec<f64> = []
+    for i in 0..raw.len() / 2 {
+        let v = raw[i * 2].to_u64() | (raw[i * 2 + 1].to_u64() << 8)
+        out.push((if v < 32768 { v.to_f64() } else { v.to_f64() - 65536.0 }) / 6000.0)
+    }
+    out
+}
+
+fn env(i: u64, decay: f64) -> f64 { std.f64.exp(-i.to_f64() / (SYNTH_RATE.to_f64() * std.f64.max(decay, 0.0001))) }
+
+fn drive(x: f64, amount: f64) -> f64 {
+    if amount <= 0.0 { return x }
+    let g = 1.0 + amount * 8.0
+    std.f64.tanh(x * g) / std.f64.tanh(g)
+}
+
+/// Pasa altos de Butterworth de segundo orden (dos seguidos hacen el de cuarto).
+fn highpass(mut x: Vec<f64>, cutoff: f64, q: f64) {
+    let w = std.f64.TAU * std.f64.min(cutoff, SYNTH_RATE.to_f64() * 0.45) / SYNTH_RATE.to_f64()
+    let c = std.f64.cos(w)
+    let alpha = std.f64.sin(w) / (2.0 * q)
+    let a0 = 1.0 + alpha
+    let b0 = (1.0 + c) / 2.0 / a0
+    let b1 = -(1.0 + c) / a0
+    let a1 = -2.0 * c / a0
+    let a2 = (1.0 - alpha) / a0
+    let x1 = 0.0
+    let x2 = 0.0
+    let y1 = 0.0
+    let y2 = 0.0
+    for i in 0..x.len() {
+        let v = x[i]
+        let y = b0 * v + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2
+        x2 = x1
+        x1 = v
+        y2 = y1
+        y1 = y
+        x[i] = y
+    }
+}
+
+fn peak(x: Vec<f64>) -> f64 {
+    let m = 0.0
+    for v in x { m = std.f64.max(m, std.f64.max(v, -v)) }
+    m
+}
+
+fn normalize(mut x: Vec<f64>, to: f64) {
+    let m = peak(x)
+    if m <= 0.000000001 { return }
+    for i in 0..x.len() { x[i] = x[i] / m * to }
+}
+
+fn length(seconds: f64) -> u64 { (seconds * SYNTH_RATE.to_f64()).to_u64() }
+
+/// Mono a 44100 con el pico en LEVEL. Los mismos numeros dan el mismo sonido.
+pub fn synth_render(v: u64, p: Vec<f64>, noise: Vec<f64>) -> Vec<f64> {
+    let rate = SYNTH_RATE.to_f64()
+    let out: Vec<f64> = []
+    if v == 0 {
+        let n = length(std.f64.min(2.0, p[3] * 7.0 + 0.02))
+        let click = [noise[i] for i in 0..n]
+        highpass(mut click, 2000.0, 0.7071067811865476)
+        let phase = 0.0
+        for i in 0..n {
+            let f = p[1] + (p[0] - p[1]) * std.f64.exp(-(i.to_f64() / rate) / p[2])
+            phase += f
+            let body = std.f64.sin(std.f64.TAU * phase / rate) * env(i, p[3])
+            out.push(drive(body + click[i] * env(i, 0.004) * p[4] * 0.6, p[5]))
+        }
+    } else if v == 1 {
+        let n = length(std.f64.min(1.5, std.f64.max(p[1], p[3]) * 7.0 + 0.02))
+        let hiss = [noise[i] for i in 0..n]
+        highpass(mut hiss, p[2], 0.7071067811865476)
+        for i in 0..n { hiss[i] = hiss[i] * env(i, p[3]) }
+        normalize(mut hiss, 1.0)
+        for i in 0..n {
+            let t = i.to_f64() / rate
+            let tone = (std.f64.sin(std.f64.TAU * p[0] * t) + 0.5 * std.f64.sin(std.f64.TAU * p[0] * 1.62 * t)) / 1.5
+            out.push(drive((1.0 - p[4]) * (tone * env(i, p[1])) + p[4] * hiss[i], p[5]))
+        }
+    } else {
+        let n = length(std.f64.min(2.0, p[1] * 8.0 + 0.02))
+        // los osciladores cuadrados de la 808
+        let ratios = [205.3f64, 304.4, 369.6, 522.7, 540.0, 800.0]
+        for i in 0..n {
+            let t = i.to_f64() / rate
+            let metal = 0.0
+            for k in 0..6 {
+                let s = std.f64.sin(std.f64.TAU * ratios[k] * p[0] * t + k.to_f64())
+                metal += if s > 0.0 { 1.0f64 } else if s < 0.0 { -1.0f64 } else { 0.0f64 }
+            }
+            out.push(p[3] * (metal / 6.0) + (1.0 - p[3]) * noise[i] * 0.5)
+        }
+        highpass(mut out, p[2], 0.541196100146197)
+        highpass(mut out, p[2], 1.3065629648763766)
+        for i in 0..n { out[i] = out[i] * env(i, p[1]) }
+        normalize(mut out, 1.0)
+        for i in 0..n { out[i] = drive(out[i], p[4]) }
+    }
+    normalize(mut out, p[if v == 2 { 5 } else { 6 }])
+    // los ultimos 3 ms bajan a cero
+    let n = out.len()
+    let fade = std.num.min(n, length(0.003))
+    for i in 0..fade { out[n - fade + i] = out[n - fade + i] * (1.0 - i.to_f64() / (fade - 1).to_f64()) }
+    out
+}
+
+/// De 44100 a 48000 (160/147) con un filtro sinc de 32 puntos.
+fn resample(x: Vec<f64>) -> Vec<f32> {
+    let taps: Vec<f64> = []
+    for phase in 0..160 {
+        for k in 0..32 {
+            let d = k.to_f64() - 15.0 - phase.to_f64() / 160.0
+            let sinc = if d == 0.0 { 1.0 } else { std.f64.sin(std.f64.PI * d) / (std.f64.PI * d) }
+            let w = std.f64.PI * d / 16.0
+            taps.push(sinc * (0.42 + 0.5 * std.f64.cos(w) + 0.08 * std.f64.cos(2.0 * w)))
+        }
+    }
+    let out: Vec<f32> = []
+    let n = x.len()
+    for i in 0..(n * 160 + 146) / 147 {
+        let at = i * 147
+        let base = at / 160
+        let row = at % 160 * 32
+        let sum = 0.0
+        for k in 0..32 {
+            if base + k >= 15 && base + k - 15 < n { sum += x[base + k - 15] * taps[row + k] }
+        }
+        out.push(sum.to_f32())
+    }
+    out
+}
+
+/// El preset `k` de la voz `v`, listo para comparar con Python.
+/// Los numeros de una voz metidos en sus limites.
+pub fn synth_clamp(v: u64, p: Vec<f64>) -> Vec<f64> {
+    let out = p.clone()
+    for i in 0..param_count(v) {
+        let (lo, hi) = param_range(v, i)
+        out[i] = std.f64.min(std.f64.max(out[i], lo), hi)
+    }
+    out
+}
+
+/// La voz que se esta editando y sus numeros.
+pub fn DrumSynth.edited(d: DrumSynth, v: u64) -> Vec<f64> { [d.params[v * PARAMS + i] for i in 0..PARAMS] }
+
+pub fn synth_preset(v: u64, k: u64) -> Vec<f64> fails { std.Malformed } { synth_render(v, preset_params(v, k), noise_table()?) }
+
+// --- estado ---------------------------------------------------
+
+fn DrumSynth.current(d: DrumSynth) -> Vec<f64> { [d.params[d.voice * PARAMS + i] for i in 0..PARAMS] }
+
+fn DrumSynth.sound(d: DrumSynth, v: u64, p: Vec<f64>) -> Vec<f32> { resample(synth_render(v, p, d.noise)) }
+
+/// Calcula el sonido de la prueba con lo que se ve.
+fn DrumSynth.audition(mut d: DrumSynth) { d.kit[PREVIEW_SLOT] = d.sound(d.voice, d.current()) }
+
+/// Las filas que suenan con el synth.
+pub fn DrumSynth.mask(d: DrumSynth) -> u64 {
+    let m: u64 = 0
+    for i in 0..16 { if d.assign[i] != NONE { m = m | (1 << i) } }
+    m
+}
+
+fn DrumSynth.load_preset(mut d: DrumSynth, k: u64) {
+    d.preset[d.voice] = k % 5
+    let p = preset_params(d.voice, k % 5)
+    for i in 0..PARAMS { d.params[d.voice * PARAMS + i] = p[i] }
+}
+
+fn DrumSynth.send(mut d: DrumSynth) {
+    d.assign[d.lane] = d.voice
+    for i in 0..PARAMS { d.assigned[d.lane * PARAMS + i] = d.params[d.voice * PARAMS + i] }
+    d.kit[d.lane] = d.sound(d.voice, d.current())
+    d.rev += 1
+}
+
+fn DrumSynth.remove(mut d: DrumSynth) {
+    if d.assign[d.lane] == NONE { return }
+    d.assign[d.lane] = NONE
+    d.kit[d.lane] = []
+    d.rev += 1
+}
+
+/// Texto que se guarda: una linea por fila asignada, con los numeros x 10000.
+pub fn DrumSynth.to_text(d: DrumSynth) -> str {
+    let out = ""
+    for lane in 0..16 {
+        if d.assign[lane] == NONE { continue }
+        out.push("$lane ${d.assign[lane]}")
+        for i in 0..PARAMS { out.push(" ${std.f64.round(d.assigned[lane * PARAMS + i] * 10000.0).to_u64()}") }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn DrumSynth.from_text(mut d: DrumSynth, text: str) {
+    for line in text.split("\n") {
+        let words = line.split(" ")
+        if words.len() != 9 { continue }
+        let nums: Vec<u64> = []
+        for w in words {
+            try { nums.push(std.num.parse_u64(w)?) } catch {
+                std.Malformed { .. } => {}
+                std.Overflow { .. } => {}
+            }
+        }
+        if nums.len() != 9 || nums[0] > 15 || nums[1] >= VOICES { continue }
+        let lane = nums[0]
+        let v = nums[1]
+        d.assign[lane] = v
+        for i in 0..PARAMS {
+            let (lo, hi) = param_range(v, i)
+            d.assigned[lane * PARAMS + i] = std.f64.min(std.f64.max(nums[2 + i].to_f64() / 10000.0, lo), hi)
+        }
+        d.kit[lane] = d.sound(v, [d.assigned[lane * PARAMS + i] for i in 0..PARAMS])
+    }
+}
+
+// --- la pagina de SYN -----------------------------------------
+
+pub struct SynthUi { pub row: u64 = 0 }
+
+/// Filas: voz, preset, sus parametros, fila de bateria, enviar y quitar.
+fn synth_rows(v: u64) -> u64 { param_count(v) + 5 }
+
+pub fn Ui.synth_press(mut u: Ui, mut e: Engine, new: u64) {
+    let n = param_count(e.synth.voice)
+    let rows = synth_rows(e.synth.voice)
+    u.synth.row = std.num.min(step_to(u.synth.row, new, B_U, B_D, rows - 1), rows - 1)
+    let row = u.synth.row
+    if new & (B_L | B_R) != 0 {
+        let up = new & B_R != 0
+        if row == 0 {
+            e.synth.voice = step_to(e.synth.voice, new, B_L, B_R, VOICES - 1)
+        } else if row == 1 {
+            let v = e.synth.voice
+            e.synth.load_preset(e.synth.preset[v] + if up { 1 } else { 4 })
+        } else if row < 2 + n {
+            let v = e.synth.voice
+            let i = row - 2
+            let (lo, hi) = param_range(v, i)
+            // con X, de a pasos mas largos
+            let by = (hi - lo) / if u.pad & B_B != 0 { 8.0 } else { 40.0 }
+            let at = v * PARAMS + i
+            let to = e.synth.params[at] + if up { by } else { -by }
+            e.synth.params[at] = std.f64.min(std.f64.max(to, lo), hi)
+        } else if row == 2 + n {
+            e.synth.lane = step_to(e.synth.lane, new, B_L, B_R, 15)
+            return
+        } else {
+            return
+        }
+        e.synth.audition()
+        e.audition_req = true
+        return
+    }
+    if new & B_A == 0 { return }
+    if row == 3 + n {
+        e.synth.send()
+    } else if row == 4 + n {
+        e.synth.remove()
+        return
+    }
+    e.audition_req = true
+}
+
+pub fn Ui.synth_click(mut u: Ui, mut e: Engine, x: u64, y: u64) {
+    let n = param_count(e.synth.voice)
+    if y == 6 && x >= 9 {
+        e.synth.voice = std.num.min((x - 9) / 7, 2)
+        u.synth.row = 0
+        e.synth.audition()
+        e.audition_req = true
+    } else if y == 7 {
+        u.synth.row = 1
+        u.synth_press(mut e, if x < 16 { B_L } else { B_R })
+    } else if y >= 9 && y < 9 + n {
+        let v = e.synth.voice
+        let i = y - 9
+        u.synth.row = 2 + i
+        if x >= 15 && x < 31 {
+            let (lo, hi) = param_range(v, i)
+            e.synth.params[v * PARAMS + i] = lo + (hi - lo) * (x - 15).to_f64() / 15.0
+            e.synth.audition()
+            e.audition_req = true
+        }
+    } else if y == 17 {
+        u.synth.row = 2 + n
+        u.synth_press(mut e, if x < 12 { B_L } else { B_R })
+    } else if y == 18 {
+        u.synth.row = if x < 10 { 3 + n } else { 4 + n }
+        u.synth_press(mut e, B_A)
+    } else if y >= 20 && y < 26 {
+        e.audition_req = true
+    }
+}
+
+fn value_text(v: f64, lo: f64, hi: f64) -> str {
+    let _ = lo
+    if hi >= 100.0 { return "${std.f64.round(v).to_u64()}" }
+    if hi <= 0.5 { return "${std.f64.round(v * 1000.0).to_u64()}MS" }
+    let c = std.f64.round(v * 100.0).to_u64()
+    "${c / 100}.${dec(c % 100, 2)}"
+}
+
+pub fn Screen.draw_synth(mut s: Screen, e: Engine, u: Ui) {
+    let d = e.synth.voice
+    let n = param_count(d)
+    let row = std.num.min(u.synth.row, synth_rows(d) - 1)
+    s.text(1, 4, "PAGE 5 OF 5: DRUM SYNTH", WHITE)
+    s.text(1, 6, "VOICE", if row == 0 { RED } else { WHITE })
+    for v in 0..VOICES { s.text(9 + v * 7, 6, voice_name(v), if v == d { RED } else { GRAY }) }
+    s.text(1, 7, "PRESET", if row == 1 { RED } else { WHITE })
+    let k = e.synth.preset[d]
+    let preset = preset_params(d, k)
+    let changed = false
+    for i in 0..PARAMS { if preset[i] != e.synth.params[d * PARAMS + i] { changed = true } }
+    s.text(9, 7, "< ${preset_label(d, k)}${if changed { "*" } else { "" }} >", WHITE)
+    for i in 0..n {
+        let v = e.synth.params[d * PARAMS + i]
+        let (lo, hi) = param_range(d, i)
+        let y = 9 + i
+        s.text(1, y, param_name(d, i), if row == 2 + i { RED } else { WHITE })
+        s.text(9, y, value_text(v, lo, hi), WHITE)
+        let fill = std.f64.round((v - lo) / (hi - lo) * 15.0).to_u64() + 1
+        for c in 0..16 { s.tile(15 + c, y, if c < fill { 206 } else { 205 }) }
+    }
+    let lane = e.synth.lane
+    let name = lane_name(e, if lane < 8 { lane } else { LANE2 + lane - 8 })
+    s.text(1, 17, "LANE", if row == 2 + n { RED } else { WHITE })
+    s.text(9, 17, "< ${dec(lane + 1, 2)} $name >", WHITE)
+    s.text(1, 18, "SEND", if row == 3 + n { RED } else { WHITE })
+    s.text(10, 18, "REMOVE", if row == 4 + n { RED } else { WHITE })
+    let at = e.synth.assign[lane]
+    s.text(17, 18, if at == NONE { "BANK SAMPLE" } else { "SYNTH ${voice_name(at)}" }, GRAY)
+}
+
+/// La forma de onda del sonido de prueba, entre las filas 20 y 25.
+pub fn Screen.draw_wave(mut s: Screen, e: Engine) {
+    let d = e.synth.voice
+    let color: u8 = if d == 0 { 0x16 } else if d == 1 { 0x21 } else { 0x28 }
+    let wave = e.synth.kit[PREVIEW_SLOT].view_of()
+    let n = wave.len()
+    s.rect(8, 160, 240, 48, 0x0F)
+    let step = std.num.max(n / 240, 1)
+    for i in 0..240 {
+        if (i + 1) * step > n { break }
+        let hi: f32 = 0.0
+        let lo: f32 = 0.0
+        for k in i * step..(i + 1) * step {
+            let v = wave[k]
+            if v > hi { hi = v }
+            if v < lo { lo = v }
+        }
+        let top = (184.0 - hi * 23.0).to_u64()
+        let bottom = (184.0 - lo * 23.0).to_u64()
+        s.rect(8 + i, top, 1, bottom - top + 1, color)
+    }
+}
+
+/// El ruido de numpy que usan los golpes.
+pub fn DrumSynth.noise_copy(d: DrumSynth) -> Vec<f64> { d.noise.clone() }

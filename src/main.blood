@@ -1,9 +1,11 @@
 namespace beats
 
-/// Sin argumentos abre la ventana. Para las pruebas:
+/// Sin argumentos abre la ventana (y guarda solo). Para las pruebas, sin guardado:
 ///   --dump CUADROS RNG CUADRO [DEMO]             los registros que manda el motor
 ///   --shot CUADROS ARCHIVO [PESTANA [cancion]]   la pantalla tras esos cuadros sonando, un color por byte
-///   --pcm SEGUNDOS ARCHIVO      el sonido de Techno, 48 kHz, 16 bits, mono
+///   --synth VOZ PRESET ARCHIVO          un sonido del Drum Synth a 44100, para comparar con Python
+///   --bbsynth ONDA HPF NOTA CORTE RES CHORUS LOFI ARCHIVO   una nota de los synths del mini, sin azar
+///   --pcm SEGUNDOS ARCHIVO [BANCO]      Techno en PCM; 0 NES, 1 808, 2 909, 3 C64, 4 Drum Synth
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
     provide { std.sys.Host, std.sys.Threads.Live, Speaker, ui.WindowHost } {
         let args = std.os.args()
@@ -12,7 +14,25 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
             return 0
         }
         if args.len() >= 3 && args[0] == "--pcm" {
-            pcm(std.num.parse_u64(args[1])?, args[2])?
+            pcm(std.num.parse_u64(args[1])?, args[2], if args.len() > 3 { std.num.parse_u64(args[3])? } else { 0 })?
+            return 0
+        }
+        if args.len() >= 16 && args[0] == "--channel" {
+            channel(args)?
+            return 0
+        }
+        if args.len() >= 3 && args[0] == "--wav" {
+            let out = std.bytes.Bytes.new()
+            for v in wav_stereo(read_file(args[1].clone())) { out.push_u16_le(((v.to_i64() + 65536) % 65536).to_u64().to_u16()) }
+            std.sys.Fs.write(args[2], std.bytes.Bytes.into_vec(move out))?
+            return 0
+        }
+        if args.len() >= 9 && args[0] == "--bbsynth" {
+            bbsynth(args)?
+            return 0
+        }
+        if args.len() >= 4 && args[0] == "--synth" {
+            synth(std.num.parse_u64(args[1])?, std.num.parse_u64(args[2])?, args[3])?
             return 0
         }
         if args.len() >= 3 && args[0] == "--shot" {
@@ -37,8 +57,9 @@ fn dump(args: Vec<str>) needs { std.sys.Stdio } fails { std.sys.IoError, std.Mal
     std.sys.Stdio.write_out(out)?
 }
 
-fn pcm(secs: u64, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn pcm(secs: u64, path: str, bank: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let p = Player.new()?
+    p.engine.bank = bank % 5
     p.engine.start(true)
     let block: Vec<i16> = []
     let out = std.bytes.Bytes.new()
@@ -49,10 +70,50 @@ fn pcm(secs: u64, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.M
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
 }
 
+/// Un golpe de un canal de BEATS con sus efectos: CANAL TONO VOL PAN, reverb, entrada, mezcla, caida,
+/// filtro, lo-fi, drive, cinta, mezcla, tono, ARCHIVO. Estereo como --synth, sin ruido de cinta.
+fn channel(args: Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let m = Mini.new()?
+    m.still = true
+    m.load_samples(load_samples())
+    let n: Vec<u64> = [std.num.parse_u64(args[i + 1])? for i in 0..14]
+    let c = std.num.min(n[0], NCH - 1)
+    for k in 1..NCHP { m.chp[c * NCHP + k] = n[3 + k] }
+    let out = std.bytes.Bytes.new()
+    for x in m.one_hit(c, n[1], n[2], n[3]) { out.push_u32_le(((x.to_f64() + 100.0) * 1000000.0).to_u64().to_u32()) }
+    std.sys.Fs.write(args[15], std.bytes.Bytes.into_vec(move out))?
+}
+
+/// Una nota del synth 1, en estereo, con el mismo formato que --synth.
+fn bbsynth(args: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let m = Mini.new()?
+    m.still = true
+    m.par[P_SYN] = std.num.parse_u64(args[1])? % 3
+    m.par[P_SYN + 1] = std.num.parse_u64(args[2])?
+    m.par[P_SYN + 6] = std.num.parse_u64(args[6])? % 2
+    m.par[P_SYN + 15] = std.num.parse_u64(args[7])? % 2
+    let cut = std.num.parse_u64(args[4])?.to_f64()
+    let res = std.num.parse_u64(args[5])?.to_f64() / 100.0
+    let out = std.bytes.Bytes.new()
+    for x in m.synth_note(0, 0, std.num.parse_u64(args[3])?, cut, res) {
+        out.push_u32_le(((x.to_f64() + 2.0) * 1000000000.0).to_u64().to_u32())
+    }
+    std.sys.Fs.write(args[8], std.bytes.Bytes.into_vec(move out))?
+}
+
+/// Cada muestra como u32: (x + 2) * 1e9.
+fn synth(voice: u64, preset: u64, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for x in synth_preset(voice % 3, preset % 5)? { out.push_u32_le(((x + 2.0) * 1000000000.0).to_u64().to_u32()) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+}
+
 fn shot(tab: u64, song: bool, frames: u64, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let e = Engine.new()?
     let s = Screen.new()?
-    let u = Ui { tab }
+    let u = Ui.new()?
+    u.tab = tab
+    u.splash.on = false
     if frames > 0 { e.start(song) }
     for _i in 0..frames {
         e.tick()
@@ -63,46 +124,130 @@ fn shot(tab: u64, song: bool, frames: u64, path: str) needs { std.sys.Fs } fails
 }
 
 /// `play`: arranca sonando.
-fn run_app(play: bool) -> u8 needs { Speaker, ui.WindowHost, std.sys.Threads } fails { std.Malformed } {
+fn run_app(play: bool) -> u8 needs { Speaker, ui.WindowHost, std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.Malformed } {
     let screen = Screen.new()?
+    screen.side = true
     let first = Player.new()?
+    let dir = save_dir()
+    first.engine.mini.load_samples(load_samples())
+    let wav_dirs = sample_dirs(dir)
+    first.engine.mini.wavs = list_wavs(wav_dirs)
+    let saved = load_save(dir)
+    let skin = restore(mut first.engine, saved)
+    // un archivo en la linea de comandos se abre al empezar
+    let args = std.os.args()
+    if args.len() >= 1 && is_project(args[0].clone()) {
+        if open_project(mut first.engine, read_file(args[0].clone()), skin) is .Some(v) { skin = v }
+    }
     if play { first.engine.start(true) }
+    let u = Ui.new()?
+    u.skin = skin
     let shared = Shared.new_mutex(move first)
     let sound = std.sys.Thread.spawn(shared.share()) { move mine =>
         play_loop(mine)
         Shared.release_mutex(move mine)
     }
     let shown: Vec<u8> = []
+    let frame: Vec<u8> = []
     let pixels: Vec<u8> = []
     let zoom: u64 = 0
-    let u = Ui {}
+    // lo ultimo escrito, y los cuadros que faltan para mirar si cambio algo
+    let written = Shared.with_mutex(shared) { mut p => snapshot(p.engine, skin) }
+    let wait: u64 = 0
     let r = ui.app.Runner.open<u64, Msg>()
     while r.next(mut u, { _u, mut sh =>
-        sh.window(1, "Bottle Beats", 800.0, 750.0)
+        sh.window(1, "Bottle Beats", 960.0, 740.0)
         sh.every("refresh", std.time.millis(16), .Refresh)
-    }, { _id, u, mut v => draw(u, mut v) }, { mut u, move msg, mut _c =>
+    }, { _id, u, mut v => draw(u, mut v) }, { mut u, move msg, mut c =>
+        c.focus(ui.key("page"))
         Shared.with_mutex(shared) { mut p => u.apply(mut p.engine, msg) }
     }) {
         Shared.with_mutex(shared) { mut p => screen.draw(p.engine, u, p.error) }
+        if u.open_url != "" {
+            open_link(u.open_url.clone())
+            u.open_url = ""
+        }
+        if u.want != 0 {
+            let want = u.want
+            u.want = 0
+            if want == 1 {
+                let data = Shared.with_mutex(shared) { mut p => snapshot(p.engine, u.skin) }
+                let name = save_project(dir, data)
+                u.notice = if name == "" { "COULD NOT SAVE" } else { "SAVED ${std.text.ascii_upper_str(name)}" }
+            } else if want - 2 < u.files.len() {
+                let data = read_file(u.files[want - 2].clone())
+                let skin = u.skin
+                let opened = Shared.with_mutex(shared) { mut p => open_project(mut p.engine, data, skin) }
+                if opened is .Some(v) {
+                    u.skin = v
+                    u.notice = "PROJECT OPENED"
+                } else {
+                    u.notice = "NOT A PROJECT FILE"
+                }
+            }
+            wait = 0
+        }
+        if u.tab == OPT && wait % 30 == 0 { u.files = list_projects(dir) }
+        if (u.tab == BEATS1 || u.tab == BEATS2) && wait % 30 == 0 {
+            let found = list_wavs(wav_dirs)
+            Shared.with_mutex(shared) { mut p => p.engine.mini.wavs = found.clone() }
+        }
+        // sonidos propios elegidos: el Drum Synth se arma y los .wav se leen fuera del audio
+        let missing: Vec<u64> = []
+        let names: Vec<str> = []
+        Shared.with_mutex(shared) { mut p =>
+            if p.engine.mini.waiting {
+                p.engine.mini.waiting = false
+                p.engine.mini.make_synths(p.engine.synth.noise_copy())
+                for ch in p.engine.mini.missing_files() {
+                    missing.push(ch)
+                    names.push(p.engine.mini.own_name[ch].clone())
+                }
+            }
+        }
+        let job: Vec<WetJob> = []
+        Shared.with_mutex(shared) { mut p =>
+            if p.engine.mini.next_wet(p.engine.cur_pat) is .Some(j) { job.push(j) }
+        }
+        for j in job {
+            let wet = channel_wet(j.dry, j.source, j.decay, j.cut)
+            Shared.with_mutex(shared) { mut p => p.engine.mini.put_wet(j.key.clone(), wet) }
+        }
+        for i in 0..missing.len() {
+            let data = load_wav(wav_dirs, names[i].clone())
+            let ch = missing[i]
+            if data.len() == 0 { u.notice = "SAMPLE NOT FOUND" } else {
+                Shared.with_mutex(shared) { mut p => p.engine.mini.put_own(ch, data) }
+            }
+        }
+        if wait == 0 {
+            wait = 60
+            let now = Shared.with_mutex(shared) { mut p => snapshot(p.engine, u.skin) }
+            if now != written && write_save(dir, now) { written = now.clone() }
+        }
+        wait -= 1
         let .Some(info) = r.window(1) else { continue }
         // llena la ventana; la textura va al entero siguiente, asi los pixeles quedan nitidos
-        let fit = std.num.max(std.num.min(info.w / 256.0, info.h / 240.0), 0.5)
-        u.w = 256.0 * fit
+        let fit = std.num.max(std.num.min(info.w / 304.0, info.h / 240.0), 0.5)
+        u.w = 304.0 * fit
         u.h = 240.0 * fit
         let k = std.num.clamp((fit * info.scale + 0.99).to_u64(), 1, 8)
-        if k == zoom && shown == screen.px { continue }
-        screen.scale(mut pixels, k)
+        screen.framed(mut frame, u.tab, u.has_bar())
+        if k == zoom && shown == frame { continue }
+        scale_rgba(frame, W + SIDE, mut pixels, k, u.skin)
         // upload_external no existe en Linux; la imagen comun anda en los dos sistemas
         let img = ui.ImageId.none()
-        let _ = r.with_window(1) { mut w => img = w.replace_image(u.img, pixels, W * k, H * k) }
+        let _ = r.with_window(1) { mut w => img = w.replace_image(u.img, pixels, (W + SIDE) * k, H * k) }
         if !img.is_none() {
             u.img = img
             zoom = k
-            shown = screen.px.clone()
+            shown = frame.clone()
             r.invalidate(1)
         }
     }
     r.close()
+    let last = Shared.with_mutex(shared) { mut p => snapshot(p.engine, u.skin) }
+    if last != written { let _ = write_save(dir, last) }
     Shared.with_mutex(shared) { mut p => p.quit = true }
     match move sound {
         .Ok(t) => std.sys.Thread.join(move t)
@@ -110,4 +255,56 @@ fn run_app(play: bool) -> u8 needs { Speaker, ui.WindowHost, std.sys.Threads } f
     }
     Shared.release_mutex(move shared)
     0
+}
+
+/// La carpeta del programa (arg0 es su ruta); vacia si no se sabe.
+pub fn exe_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.arg0_bytes() is .Some(raw) {
+        let me = std.bytes.Bytes.into_str_lossy(move raw)
+        let cut = 0u64
+        for i in 0..me.len() {
+            let c = me.byte(i)
+            if c == 0x2F || c == 0x5C { cut = i }
+        }
+        return me[0..cut].clone()
+    }
+    ""
+}
+
+/// Los samples: en `assets` al lado del programa, y si no en la carpeta de trabajo.
+fn load_samples() -> Vec<u8> needs { std.sys.Fs, std.sys.Env } {
+    let places: Vec<str> = []
+    let exe = exe_dir()
+    if exe != "" { places.push("$exe/assets/mini.bin") }
+    places.push("assets/mini.bin")
+    for path in places {
+        try {
+            return std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(path, 40000000)?)
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+    }
+    []
+}
+
+/// Abre un enlace en el navegador: el explorador de Windows, o xdg-open si no esta.
+fn open_link(url: str) needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command("explorer.exe")
+        cmd.args.push(url.clone())
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        // el explorador siempre devuelve 1
+        std.sys.Nonzero { .. } => {}
+        std.sys.IoError { .. } => {
+            try {
+                let cmd = std.sys.command("xdg-open")
+                cmd.args.push(url.clone())
+                let _ = std.sys.Process.run(cmd)?
+            } catch {
+                std.sys.Nonzero { .. } => {}
+                std.sys.IoError { .. } => {}
+            }
+        }
+    }
 }

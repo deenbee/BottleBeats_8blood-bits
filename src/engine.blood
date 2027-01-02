@@ -88,6 +88,8 @@ pub struct Engine {
     pub mute_d: u64 = 0
     pub mute_x: u64 = 0
     pub mute_m: u64 = 0
+    /// 0 = sonido NES; 1 = 808; 2 = 909; 3 = C64.
+    pub bank: u64 = 0
     /// Fila que suena de prueba con el secuenciador parado; 255 = ninguna.
     pub preview: u64 = 255
     pub preview_note: u64 = 0
@@ -99,6 +101,32 @@ pub struct Engine {
     /// Lo que muestran los vumetros: volumen del ruido y cuadros que le quedan al sample.
     noise_vol: u64 = 0
     smpl_time: u64 = 0
+    /// Pasos que sonaron desde la ultima vez que el juego miro.
+    pub trigs: u64 = 0
+    /// Pasos sonados desde siempre: Bottle Beats mini avanza cuando cambia.
+    pub steps: u64 = 0
+    pub mini: Mini
+    /// Volumen general (0 a 100) y tamano de buffer (ver `block_frames`).
+    pub volume: u64 = 100
+    /// Idioma de la pantalla: 0 ingles, 1 espanol.
+    pub lang: u64 = 0
+    pub buffer: u64 = 1
+    /// Mixer del mini: nivel de SQ1, SQ2, tracker, synth 1, synth 2 y chip NES, cuales estan mudos,
+    /// y el pico de la salida (0 a 20) para el vumetro del master.
+    pub levels: Vec<u64> = Vec.filled(6, 100)
+    pub lmute: u64 = 0
+    pub peak: u64 = 0
+    /// LIV: pasos que se repiten (0 = no), y la repeticion en curso.
+    pub rp_req: u64 = 0
+    rp_on: u64 = 0
+    rp_start: u64 = 0
+    rp_pat: u64 = 0
+    /// Efectos en vivo: eco, reverb, filtro y crusher, de 0 a 4.
+    pub fx: Vec<u64> = [0, 0, 0, 0]
+    pub fxp: Vec<u64> = fx_defaults()
+    pub synth: DrumSynth
+    /// Hay que hacer oir la prueba del Drum Synth.
+    pub audition_req: bool = false
 }
 
 pub fn Engine.new() -> Engine fails { std.Malformed } {
@@ -108,13 +136,14 @@ pub fn Engine.new() -> Engine fails { std.Malformed } {
     m.push_hex_decoded(beats.data.techno())?
     while m.len() < 0xC000 { m.push(0) }
     m.push_hex_decoded(beats.data.rom())?
-    Engine { m, writes: [], leds: Vec.filled(19, 0), voices: Vec.filled(3, Voice {}) }
+    Engine { m, writes: [], leds: Vec.filled(19, 0), voices: Vec.filled(3, Voice {}), synth: DrumSynth.new()?, mini: Mini.new()? }
 }
 
 /// Reemplaza la cancion por la demo `i`, como al cargarla en la consola.
 pub fn Engine.load(mut e: Engine, i: u64) fails { std.Malformed } {
     let d: Vec<u8> = []
     d.push_hex_decoded(beats.demos.song(i))?
+    let best = e.m.slice(0x7900, 0x7910)
     let a = SONG
     let k: u64 = 0
     while k < d.len() {
@@ -130,6 +159,7 @@ pub fn Engine.load(mut e: Engine, i: u64) fails { std.Malformed } {
         }
         k += 2
     }
+    for i in 0..16 { e.m[0x7900 + i] = best[i] }
     e.stop()
     e.mute_d = 0
     e.mute_x = 0
@@ -146,6 +176,44 @@ pub fn Engine.start(mut e: Engine, song: bool) {
     e.pat = if song { e.at(S_ORDER) } else { e.cur_pat }
     e.play = if song { 2 } else { 1 }
     e.starting = true
+}
+
+const RECORD_MARK: u64 = 0x42
+
+/// Record guardado en `at`: dos letras de marca y el puntaje dividido por 10.
+pub fn Engine.best(e: Engine, at: u64) -> u64 {
+    if e.at(at - 2) != RECORD_MARK { return 0 }
+    e.word(at, at + 1)
+}
+
+pub fn Engine.set_best(mut e: Engine, at: u64, v: u64) {
+    e.m[at - 2] = RECORD_MARK.to_u8()
+    e.m[at] = (v & 255).to_u8()
+    e.m[at + 1] = (v >> 8).to_u8()
+}
+
+/// El azar de la consola, de 0 a 63.
+pub fn Engine.random(mut e: Engine) -> u64 {
+    let r = lfsr(e.rng) ^ (e.frame & 255)
+    e.rng = if r == 0 { 0xA7 } else { r }
+    e.rng >> 2
+}
+
+/// Un byte al azar.
+pub fn Engine.roll(mut e: Engine) -> u64 {
+    e.random()
+    e.random()
+    e.rng
+}
+
+/// El patron tiene algun golpe o alguna nota.
+pub fn Engine.pat_used(e: Engine, p: u64) -> bool {
+    let a = e.pattern(p)
+    let b = e.pattern2(p)
+    for i in 0..16 {
+        if e.m[a + i] != 0 || e.m[a + 32 + i] != 0 || e.m[a + 80 + i] != 0 || e.m[a + 128 + i] != 0 || e.m[b + i] != 0 { return true }
+    }
+    false
 }
 
 pub fn Engine.stop(mut e: Engine) {
@@ -181,12 +249,6 @@ priv fn lfsr(v: u64) -> u64 {
     if v & 128 != 0 { s ^ 0x1D } else { s }
 }
 
-priv fn Engine.random(mut e: Engine) -> u64 {
-    let r = lfsr(e.rng) ^ (e.frame & 255)
-    e.rng = if r == 0 { 0xA7 } else { r }
-    e.rng >> 2
-}
-
 /// Un cuadro de la consola (1/60 s): deja en `writes` lo que se manda al chip.
 pub fn Engine.tick(mut e: Engine) {
     e.writes.clear()
@@ -195,6 +257,7 @@ pub fn Engine.tick(mut e: Engine) {
     if e.play != 0 {
         if e.starting {
             e.starting = false
+            e.rp_on = 0
             e.acc = 0
             e.thr = BASE + e.at(S_SWING) * 16
             e.do_step()
@@ -210,6 +273,10 @@ pub fn Engine.tick(mut e: Engine) {
     }
     if e.smpl_time > 0 { e.smpl_time -= 1 }
     e.do_preview()
+    if e.audition_req {
+        e.audition_req = false
+        e.put(40, 0)
+    }
     e.drums_out()
     e.voice(2)
     e.voice(1)
@@ -237,12 +304,26 @@ priv fn Engine.do_preview(mut e: Engine) {
 
 priv fn Engine.do_step(mut e: Engine) {
     e.used = 0
-    e.vis_step = e.step
-    e.vis_pat = e.pat
-    e.vis_pos = e.pos
-    let p = e.pattern(e.pat)
-    let x = e.pattern2(e.pat)
+    // LIV: vuelve sobre los ultimos pasos; el tiempo real sigue corriendo por debajo
     let s = e.step
+    let pat = e.pat
+    if e.rp_req == 0 {
+        e.rp_on = 0
+    } else {
+        if e.rp_req != e.rp_on {
+            e.rp_on = e.rp_req
+            e.rp_pat = e.pat
+            e.rp_start = e.step & (255 - (e.rp_req - 1))
+        }
+        pat = e.rp_pat
+        s = ((e.step + 256 - e.rp_start) & (e.rp_on - 1)) + e.rp_start
+        if s >= e.pattern_len(pat) { s = e.rp_start }
+    }
+    e.vis_step = s
+    e.vis_pat = pat
+    e.vis_pos = e.pos
+    let p = e.pattern(pat)
+    let x = e.pattern2(pat)
     let hits = e.at(p + s) & (255 - e.mute_d)
     if hits != 0 { e.drum_hit(hits, e.at(p + s + 16)) }
     let more = e.at(x + s) & (255 - e.mute_x)
@@ -250,11 +331,12 @@ priv fn Engine.do_step(mut e: Engine) {
     for k in 0..3 {
         let v: u64 = 2 - k
         if e.mute_m & (1 << v) == 0 {
-            let a = e.notes(e.pat, v) + s
+            let a = e.notes(pat, v) + s
             e.voices[v].gate = 0
             e.trig(v, e.at(a), e.at(a + 16), e.at(a + 32))
         }
     }
+    e.steps += 1
     e.step += 1
     if e.step >= e.pattern_len(e.pat) {
         e.step = 0
@@ -272,6 +354,22 @@ priv fn Engine.drum_hit(mut e: Engine, mask: u64, acc: u64) {
     let hits = if e.at(S_MIX + 1) == 15 { mask & 0xFD } else { mask }
     for i in 0..8 {
         if hits & (1 << i) != 0 { e.leds[i] = 6 }
+    }
+    if hits != 0 { e.trigs += 1 }
+    // las filas con sonido del Drum Synth no usan el chip
+    let synth = e.synth.mask() & 255
+    for i in 0..8 {
+        let bit: u64 = 1 << i
+        if hits & synth & bit != 0 { e.put(24 + i, e.at(S_MIX + i) | (if acc & bit != 0 { 16 } else { 0 })) }
+    }
+    let hits = hits & (255 - synth)
+    if hits == 0 { return }
+    if e.bank != 0 {
+        for i in 0..8 {
+            let bit: u64 = 1 << i
+            if hits & bit != 0 { e.put(24 + i, e.at(S_MIX + i) | (if acc & bit != 0 { 16 } else { 0 })) }
+        }
+        return
     }
     // ruido: gana la primera fila de la lista que tenga
     for i in 0..7 {
@@ -308,7 +406,28 @@ priv fn Engine.drum_hit(mut e: Engine, mask: u64, acc: u64) {
 }
 
 /// Segunda pagina: cada golpe toma el ruido y el triangle si quedaron libres.
-priv fn Engine.drum_x(mut e: Engine, hits: u64, acc: u64) {
+priv fn Engine.drum_x(mut e: Engine, mask: u64, acc: u64) {
+    let synth = e.synth.mask() >> 8
+    for i in 0..8 {
+        let bit: u64 = 1 << i
+        if mask & synth & bit != 0 {
+            e.leds[LANE2 + i] = 6
+            e.put(32 + i, e.at(S_MIX2 + i) | (if acc & bit != 0 { 16 } else { 0 }))
+        }
+    }
+    let hits = mask & (255 - synth)
+    if mask != 0 { e.trigs += 1 }
+    if hits == 0 { return }
+    if e.bank != 0 {
+        for i in 0..8 {
+            let bit: u64 = 1 << i
+            if hits & bit != 0 {
+                e.leds[LANE2 + i] = 6
+                e.put(32 + i, e.at(S_MIX2 + i) | (if acc & bit != 0 { 16 } else { 0 }))
+            }
+        }
+        return
+    }
     for i in 0..8 {
         let bit = e.at(beats.data.X_BIT + i)
         if bit & hits != 0 {
@@ -378,6 +497,7 @@ priv fn Engine.trig(mut e: Engine, x: u64, note: u64, inst: u64, par: u64) {
     }
     let n = note - 2
     e.leds[8 + x] = 6
+    e.trigs += 1
     if fx == FX_RND {
         let r = e.random() & 7
         while r > par & 7 { r = e.random() & 7 }
@@ -555,4 +675,18 @@ priv fn Engine.put_hi(mut e: Engine, x: u64, reg: u64, v: u64) {
         e.voices[x].last_hi = v
         e.put(reg, v)
     }
+}
+
+/// Deja la cancion de la consola sin una sola nota (los instrumentos quedan).
+pub fn Engine.clear_song(mut e: Engine) {
+    for p in 0..32 {
+        let a = e.pattern(p)
+        for i in 0..176 { e.m[a + i] = 0 }
+        let b = e.pattern2(p)
+        for i in 0..32 { e.m[b + i] = 0 }
+    }
+}
+
+pub fn Engine.bus_gain(e: Engine, i: u64) -> f32 {
+    if e.lmute & (1 << i) != 0 { 0.0f32 } else { e.levels[i].to_f32() / 100.0 }
 }

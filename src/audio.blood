@@ -7,12 +7,20 @@ shareable extern service Speaker {
     fn close() = "beats_audio_close"
 }
 
-/// 10 ms por bloque.
-const BLOCK: u64 = 480
+/// Los tamanos de buffer que se pueden elegir, en cuadros: 5, 10, 20 y 40 ms. Hay cuatro en cola.
+pub fn block_frames(i: u64) -> u64 { [240u64, 480, 960, 1920][i % 4] }
 
 pub struct Player {
     pub engine: Engine
     apu: Apu
+    fx: Fx = Fx {}
+    fx2: Fx = Fx {}
+    /// La tanda de Bottle Beats mini, estereo.
+    wide: Vec<f32> = []
+    seen: u64 = 0
+    /// Cuanto baja el limitador para que no sature (1.0 = nada).
+    limit: f32 = 1.0
+    mix: Vec<f32> = []
     clock: u64 = 0
     pub quit: bool = false
     pub error: u32 = 0
@@ -21,30 +29,63 @@ pub struct Player {
 pub fn Player.new() -> Player fails { std.Malformed } {
     let rom: Vec<u8> = []
     rom.push_hex_decoded(beats.data.rom())?
-    Player { engine: Engine.new()?, apu: Apu.new(move rom) }
+    Player { engine: Engine.new()?, apu: Apu.new(move rom, beats.banks.samples()?) }
 }
 
-/// Calcula `n` muestras: 60.0988 veces por segundo le toca un cuadro al motor.
+/// Calcula `n` cuadros estereo (2 x `n` muestras, n <= BLOCK). 60.0988 veces por segundo le toca un
+/// cuadro al motor.
 pub fn Player.render(mut p: Player, mut out: Vec<i16>, n: u64) {
     out.clear()
-    for _i in 0..n {
+    p.mix.clear()
+    let bpm = p.engine.bpm()
+    p.engine.mini.modulate(n.to_f64() / RATE.to_f64(), 15.0 / bpm.to_f64())
+    p.wide.clear()
+    for _i in 0..n * 2 { p.wide.push(0.0) }
+    let g = [p.engine.bus_gain(0), p.engine.bus_gain(1), p.engine.bus_gain(2), p.engine.bus_gain(3), p.engine.bus_gain(4)]
+    p.engine.mini.render(mut p.wide, g)
+    let chip = p.engine.bus_gain(5)
+    for i in 0..n {
         p.clock += 600988
         if p.clock >= RATE * 10000 {
             p.clock -= RATE * 10000
             p.engine.tick()
+            p.apu.synth = p.engine.synth.mask()
+            p.apu.bank = if p.engine.bank == 0 { 255 } else { p.engine.bank - 1 }
             for w in p.engine.writes { p.apu.write(w) }
+            if p.engine.play == 0 {
+                p.engine.mini.stop()
+                p.seen = p.engine.steps
+            } else if p.engine.steps != p.seen {
+                p.seen = p.engine.steps
+                let pat = p.engine.vis_pat
+                let step = p.engine.vis_step
+                p.engine.mini.tick(pat, step, p.engine.bpm())
+            }
         }
-        let v = p.apu.sample() * 40000.0
-        out.push(std.num.clamp(v.to_i64(), -32767, 32767).to_i16())
+        let raw = p.apu.sample(p.engine.synth.kit) * chip
+        let l = p.fx.process(raw + p.wide[i * 2], p.engine.fx, p.engine.fxp, bpm) * 40000.0
+        let r = p.fx2.process(raw + p.wide[i * 2 + 1], p.engine.fx, p.engine.fxp, bpm) * 40000.0
+        p.mix.push(l)
+        p.mix.push(r)
     }
+    // limitador: si la tanda no entra, baja en el momento y despues vuelve de a poco
+    let peak = 0.0f32
+    for v in p.mix { peak = std.num.max(peak, std.num.max(v, 0.0f32 - v)) }
+    let gain = std.num.min(p.limit + 0.01, 1.0f32)
+    if peak * gain > 32700.0 { gain = 32700.0 / peak }
+    p.limit = gain
+    let master = gain * p.engine.volume.to_f32() / 100.0
+    let loud = std.num.min((peak * master).to_i64(), 32767)
+    p.engine.peak = (loud.to_u64() * 20 + 16000) / 32767
+    for v in p.mix { out.push(std.num.clamp((v * master).to_i64(), -32767, 32767).to_i16()) }
 }
 
 pub fn play_loop(player: view Shared<Mutex<Player>>) needs { Speaker } {
     let err = Speaker.open(RATE.to_u32())
-    let buf: Vec<i16> = Vec.with_capacity(BLOCK)
+    let buf: Vec<i16> = Vec.with_capacity(4096)
     while err == 0 {
         let quit = Shared.with_mutex(player) { mut p =>
-            p.render(mut buf, BLOCK)
+            p.render(mut buf, block_frames(p.engine.buffer))
             p.quit
         }
         if quit { break }

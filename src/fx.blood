@@ -1,0 +1,124 @@
+/// Efectos en vivo de la pestana LIV, sobre la salida: crusher, filtro, delay y reverb.
+/// Cada uno tiene su nivel (0 a 4) y tres controles propios, cada uno en su pagina.
+namespace beats
+
+const ECHO_LEN: u64 = 145000
+const PRE_LEN: u64 = 4000
+
+/// Controles de todos los efectos, tres por efecto, en el orden delay, reverb, filtro, crusher.
+pub const FX_PARAMS: u64 = 12
+
+pub fn fx_defaults() -> Vec<u64> { [2, 4, 8, 5, 3, 0, 0, 8, 5, 5, 6, 0] }
+
+pub fn fx_max(i: u64) -> u64 { [5u64, 8, 8, 8, 8, 8, 2, 16, 8, 12, 16, 8][i] }
+
+pub fn fx_min(i: u64) -> u64 { if i == 9 { 2 } else if i == 10 { 1 } else { 0 } }
+
+pub fn fx_label(i: u64) -> str {
+    ["TIME", "REPEATS", "TONE", "SIZE", "DAMP", "PREDELAY", "TYPE", "CUTOFF", "RESONANCE", "BITS", "DIVIDE", "DRIVE"][i].clone()
+}
+
+/// Hz del filtro en cada paso de CUTOFF.
+fn cutoff_hz(k: u64) -> f64 { 80.0 * std.f64.pow(2.0, k.to_f64() * 0.42) }
+
+pub fn fx_value(i: u64, v: u64) -> str {
+    match i {
+        0 => ["1/16", "1/8", "3/16", "1/4", "3/8", "1/2"][v].clone()
+        5 => "${v * 10} MS"
+        6 => ["LOW", "HIGH", "BAND"][v].clone()
+        7 => "${std.f64.round(cutoff_hz(v)).to_u64()} HZ"
+        10 => "/$v"
+        _ => "$v"
+    }
+}
+
+pub struct Fx {
+    echo: Vec<f32> = Vec.filled(145000, 0.0)
+    echo_at: u64 = 0
+    echo_low: f32 = 0.0
+    pre: Vec<f32> = Vec.filled(4000, 0.0)
+    pre_at: u64 = 0
+    combs: Vec<Vec<f32>> = [Vec.filled(1695, 0.0), Vec.filled(1760, 0.0), Vec.filled(1623, 0.0), Vec.filled(1548, 0.0)]
+    comb_at: Vec<u64> = Vec.filled(4, 0)
+    comb_low: Vec<f32> = Vec.filled(4, 0.0)
+    passes: Vec<Vec<f32>> = [Vec.filled(605, 0.0), Vec.filled(480, 0.0)]
+    pass_at: Vec<u64> = Vec.filled(2, 0)
+    low: f32 = 0.0
+    band: f32 = 0.0
+    held: f32 = 0.0
+    hold: u64 = 0
+    /// Cuanto se oye cada cola: bajan de a poco al apagar el efecto.
+    echo_mix: f32 = 0.0
+    verb_mix: f32 = 0.0
+    /// Coeficiente del filtro, calculado solo cuando cambia CUTOFF.
+    cut_of: u64 = 99
+    cut: f32 = 0.0
+}
+
+/// `amounts`: niveles de delay, reverb, filtro y crusher. `p`: sus controles.
+pub fn Fx.process(mut f: Fx, x: f32, amounts: Vec<u64>, p: Vec<u64>, bpm: u64) -> f32 {
+    let v = x
+    let crush = amounts[3]
+    if crush != 0 {
+        // menos muestras por segundo y menos bits
+        if f.hold == 0 {
+            f.hold = p[10]
+            let drive = 1.0f32 + p[11].to_f32() * 0.5
+            let levels = (1u64 << (p[9] - 1)).to_f32() * 2.0
+            let hot = std.f32.min(std.f32.max(v * drive, -1.0), 1.0)
+            f.held = std.f32.floor(hot * levels + 0.5) / levels
+        }
+        f.hold -= 1
+        v += (f.held - v) * (crush.to_f32() * 0.25)
+    }
+    let filter = amounts[2]
+    if filter != 0 {
+        if f.cut_of != p[7] {
+            f.cut_of = p[7]
+            f.cut = (2.0 * std.f64.sin(std.f64.PI * cutoff_hz(p[7]) / RATE.to_f64())).to_f32()
+        }
+        let q = 1.4f32 - p[8].to_f32() * 0.15
+        f.low += f.cut * f.band
+        let high = v - f.low - q * f.band
+        f.band += f.cut * high
+        let wet = if p[6] == 0 { f.low } else if p[6] == 1 { high } else { f.band }
+        v += (wet - v) * (filter.to_f32() * 0.25)
+    }
+    // delay sincronizado con el tempo
+    let sixteenths = [1u64, 2, 3, 4, 6, 8][p[0]]
+    let delay = std.num.clamp(RATE * 15 * sixteenths / std.num.max(bpm, 40), 1, ECHO_LEN - 1)
+    let echo = amounts[0]
+    f.echo_mix += (echo.to_f32() * 0.16 - f.echo_mix) * 0.0005
+    let old = f.echo[(f.echo_at + ECHO_LEN - delay) % ECHO_LEN]
+    // TONE bajo: cada repeticion sale mas apagada
+    f.echo_low += (old - f.echo_low) * (1.0f32 - (8 - p[2]).to_f32() * 0.11)
+    f.echo[f.echo_at] = (if echo != 0 { v } else { 0.0 }) + f.echo_low * (p[1].to_f32() * 0.1)
+    f.echo_at = (f.echo_at + 1) % ECHO_LEN
+    v += old * f.echo_mix
+    // reverb: retardo inicial, cuatro peines y dos pasa todo
+    let verb = amounts[1]
+    f.verb_mix += (verb.to_f32() * 0.035 - f.verb_mix) * 0.0005
+    f.pre[f.pre_at] = if verb != 0 { v } else { 0.0 }
+    let input = f.pre[(f.pre_at + PRE_LEN - p[5] * 480) % PRE_LEN]
+    f.pre_at = (f.pre_at + 1) % PRE_LEN
+    let feedback = 0.70f32 + p[3].to_f32() * 0.028
+    let open = 1.0f32 - p[4].to_f32() * 0.11
+    let sum: f32 = 0.0
+    for i in 0..4 {
+        let at = f.comb_at[i]
+        let out = f.combs[i][at]
+        f.comb_low[i] += (out - f.comb_low[i]) * open
+        f.combs[i][at] = input + f.comb_low[i] * feedback
+        f.comb_at[i] = if at + 1 == f.combs[i].len() { 0 } else { at + 1 }
+        sum += out
+    }
+    for i in 0..2 {
+        let at = f.pass_at[i]
+        let buffered = f.passes[i][at]
+        let out = buffered - sum
+        f.passes[i][at] = sum + buffered * 0.5
+        f.pass_at[i] = if at + 1 == f.passes[i].len() { 0 } else { at + 1 }
+        sum = out
+    }
+    v + sum * f.verb_mix
+}

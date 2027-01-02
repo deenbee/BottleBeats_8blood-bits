@@ -1,0 +1,81 @@
+/// Lee un .wav (PCM de 8, 16, 24 o 32 bits, o float de 32) y lo deja estereo a 44100.
+namespace beats
+
+priv fn u16_at(b: Vec<u8>, at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) }
+priv fn u32_at(b: Vec<u8>, at: u64) -> u64 { u16_at(b, at) | (u16_at(b, at + 2) << 16) }
+
+priv fn tag(b: Vec<u8>, at: u64, a: u8, c: u8, d: u8, e: u8) -> bool { b[at] == a && b[at + 1] == c && b[at + 2] == d && b[at + 3] == e }
+
+/// La muestra que empieza en `at`, de -1 a 1.
+priv fn sample_at(b: Vec<u8>, at: u64, bits: u64, float: bool) -> f64 {
+    if bits == 8 { return (b[at].to_f64() - 128.0) / 128.0 }
+    let bytes = bits / 8
+    let v: u64 = 0
+    for i in 0..bytes { v = v | (b[at + i].to_u64() << (i * 8)) }
+    if float {
+        // signo, 8 de exponente y 23 de mantisa
+        let exp = (v >> 23) & 255
+        if exp == 0 || exp == 255 { return 0.0 }
+        let mant = 1.0 + (v & 0x7FFFFF).to_f64() / 8388608.0
+        let x = mant * std.f64.pow(2.0, exp.to_f64() - 127.0)
+        return std.f64.max(-1.0, std.f64.min(1.0, if v >> 31 != 0 { -x } else { x }))
+    }
+    let top = 1u64 << (bits - 1)
+    let signed = if v >= top { v.to_f64() - (top * 2).to_f64() } else { v.to_f64() }
+    signed / top.to_f64()
+}
+
+/// Vacio si no es un .wav que se entienda. Se toman como mucho 10 segundos.
+pub fn wav_stereo(b: Vec<u8>) -> Vec<i16> {
+    if b.len() < 44 || !tag(b, 0, 0x52, 0x49, 0x46, 0x46) || !tag(b, 8, 0x57, 0x41, 0x56, 0x45) { return [] }
+    let at: u64 = 12
+    let format: u64 = 0
+    let channels: u64 = 0
+    let rate: u64 = 0
+    let bits: u64 = 0
+    while at + 8 <= b.len() {
+        let size = u32_at(b, at + 4)
+        if tag(b, at, 0x66, 0x6D, 0x74, 0x20) && size >= 16 && at + 8 + size <= b.len() {
+            format = u16_at(b, at + 8)
+            channels = u16_at(b, at + 10)
+            rate = u32_at(b, at + 12)
+            bits = u16_at(b, at + 22)
+            // el formato extendido dice el verdadero mas adelante
+            if format == 65534 && size >= 26 { format = u16_at(b, at + 32) }
+        } else if tag(b, at, 0x64, 0x61, 0x74, 0x61) {
+            let float = format == 3
+            if (format != 1 && !float) || channels == 0 || channels > 8 || rate < 4000 || rate > 192000 { return [] }
+            if bits != 8 && bits != 16 && bits != 24 && bits != 32 { return [] }
+            if float && bits != 32 { return [] }
+            let frame = channels * bits / 8
+            let data = at + 8
+            let frames = std.num.min(size, b.len() - data) / frame
+            if frames == 0 { return [] }
+            let ratio = rate.to_f64() / 44100.0
+            let n = std.num.min((frames.to_f64() / ratio).to_u64(), 441000)
+            let out: Vec<i16> = Vec.with_capacity(n * 2)
+            for k in 0..n {
+                let pos = std.f64.min(k.to_f64() * ratio, (frames - 1).to_f64())
+                let i = pos.to_u64()
+                let t = pos - i.to_f64()
+                let j = std.num.min(i + 1, frames - 1)
+                for side in 0..2 {
+                    let ch = if side < channels { side } else { 0u64 }
+                    let off = data + ch * bits / 8
+                    let x = sample_at(b, off + i * frame, bits, float)
+                    let y = sample_at(b, off + j * frame, bits, float)
+                    out.push(to_i16(x + (y - x) * t))
+                }
+            }
+            return out
+        }
+        at += 8 + size + size % 2
+    }
+    []
+}
+
+/// De -1 a 1 a entero de 16 bits.
+pub fn to_i16(v: f64) -> i16 {
+    let x = std.f64.max(-1.0, std.f64.min(1.0, v)) * 32767.0
+    (if x >= 0.0 { x.to_u64().to_i64() } else { -((0.0 - x).to_u64().to_i64()) }).to_i16()
+}

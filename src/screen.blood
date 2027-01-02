@@ -3,68 +3,245 @@ namespace beats
 
 pub const W: u64 = 256
 pub const H: u64 = 240
+/// La columna de pestanas de la ventana, a la izquierda de la pantalla de la consola.
+pub const SIDE: u64 = 48
+/// Las pestanas van juntas arriba: donde empieza la primera y cada cuantos puntos va la siguiente.
+pub const TAB_TOP: u64 = 6
+pub const TAB_STEP: u64 = 13
+
+/// Arriba del boton de la pestana `i`. ABOUT queda suelta abajo.
+pub fn tab_top(i: u64) -> u64 { if i == ABOUT { 226 } else { TAB_TOP + i * TAB_STEP } }
 
 /// Color de cada texto: se suma al numero de mosaico.
 pub const WHITE: u64 = 0
 pub const GRAY: u64 = 64
 pub const RED: u64 = 128
 
+/// Bancos de CHR de 4 KB.
+pub const CHR_UI: u64 = 0
+pub const CHR_SPRITES: u64 = 1
+pub const CHR_RACE: u64 = 2
+pub const CHR_ROOM: u64 = 4
+pub const CHR_SPLASH: u64 = 10
+
+/// Orden de las tablas de atributos.
+pub const AT_SEQ: u64 = 0
+pub const AT_TRK: u64 = 1
+pub const AT_SYN: u64 = 2
+pub const AT_MIX: u64 = 3
+pub const AT_ROL: u64 = 4
+pub const AT_LIV: u64 = 7
+
+/// Un sprite de 8 x 8. `attr`: 0 a 3 la paleta, 64 espejado.
+@derive(Copy)
+pub struct Sprite { x: i64, y: i64, tile: u64, attr: u64 }
+
 pub struct Screen {
-    tiles: Vec<u8>
-    base: Vec<u8>
-    map: Vec<u8>
-    pal: Vec<u8>
-    mix_colors: Vec<u8>
+    /// Textos en espanol.
+    pub es: bool = false
+    chr: Vec<u8>
+    attrs: Vec<u8>
+    pub map: Vec<u8>
+    pub pal: Vec<u8>
+    pal_main: Vec<u8>
+    sets: Vec<u8>
+    oam: Vec<Sprite>
+    pub bg_bank: u64 = 0
+    pub spr_bank: u64 = 1
+    /// Corrimiento horizontal del fondo (temblor del juego).
+    pub scroll: u64 = 0
     /// Un color de la consola (0 a 63) por pixel.
     pub px: Vec<u8>
+    /// Las pestanas van a la izquierda (la ventana); si no, arriba como en la consola.
+    pub side: bool = false
+}
+
+priv fn hexed(h: str) -> Vec<u8> fails { std.Malformed } {
+    let v: Vec<u8> = []
+    v.push_hex_decoded(h)?
+    v
 }
 
 pub fn Screen.new() -> Screen fails { std.Malformed } {
-    let tiles: Vec<u8> = []
-    tiles.push_hex_decoded(beats.data.tiles())?
-    let base: Vec<u8> = []
-    base.push_hex_decoded(beats.data.screen())?
-    let pal: Vec<u8> = []
-    pal.push_hex_decoded(beats.data.palette())?
-    let mix_colors: Vec<u8> = []
-    mix_colors.push_hex_decoded(beats.demos.mix_colors())?
-    Screen { tiles, mix_colors, map: base.clone(), base, pal, px: Vec.filled(W * H, 0) }
+    let pal = hexed(beats.nes.palette())?
+    Screen {
+        chr: hexed(beats.nes.chr())?, attrs: hexed(beats.nes.attrs())?, map: Vec.filled(1024, 0),
+        pal_main: pal.clone(), sets: hexed(beats.nes.pal_sets())?, pal, oam: [], px: Vec.filled(W * H, 0)
+    }
 }
 
-/// Los colores de la NES, como los muestra Mesen.
-pub fn nes_rgb(c: u8) -> u32 {
-    match c {
-        0x0C => 0x00404D
-        0x16 => 0xB53120
-        0x30 => 0xFFFEFF
-        0x28 => 0xBCBE00
-        0x2A => 0x5CE430
-        0x21 => 0x64B0FF
-        0x24 => 0xF36AFF
-        0x1A => 0x0C9300
-        0x17 => 0x994E00
-        _ => 0
-    }
+/// Vacia la pantalla y vuelve a los tiles y la paleta de la interfaz.
+pub fn Screen.clear(mut s: Screen) {
+    for i in 0..1024 { s.map[i] = 0 }
+    for i in 0..32 { s.pal[i] = s.pal_main[i] }
+    s.oam.clear()
+    s.bg_bank = CHR_UI
+    s.spr_bank = CHR_SPRITES
+    s.scroll = 0
+}
+
+/// Color `i` de fondo de la sala `room`.
+pub fn Screen.room_color(s: Screen, room: u64, i: u64) -> u8 { s.sets[(4 + room) * 16 + i] }
+
+/// Colores de la pantalla `i` (AT_...).
+pub fn Screen.colors(mut s: Screen, i: u64) {
+    for k in 0..64 { s.map[960 + k] = s.attrs[i * 64 + k] }
 }
 
 pub fn Screen.tile(mut s: Screen, x: u64, y: u64, t: u64) { s.map[y * 32 + x] = t.to_u8() }
 
 pub fn Screen.text(mut s: Screen, x: u64, y: u64, t: str, color: u64) {
-    for i in 0..t.len() { s.tile(x + i, y, t.byte(i).to_u64() - 32 + color) }
+    let shown = if s.es { spanish(t) } else { t.clone() }
+    for i in 0..std.num.min(shown.len(), 32 - std.num.min(x, 32)) { s.tile(x + i, y, shown.byte(i).to_u64() - 32 + color) }
 }
 
-pub fn Screen.bit(s: Screen, table: u64, t: u64, x: u64, y: u64) -> u64 {
-    let a = table + t * 16 + y
+/// Como en la consola: el primero que se pide queda arriba.
+pub fn Screen.sprite(mut s: Screen, x: u64, y: u64, t: u64, attr: u64) {
+    s.oam.push(Sprite { x: x.to_i64(), y: y.to_i64(), tile: t, attr })
+}
+
+pub fn Screen.sprite_at(mut s: Screen, x: i64, y: i64, t: u64, attr: u64) {
+    s.oam.push(Sprite { x, y, tile: t, attr })
+}
+
+/// Color 0 a 3 del punto `x`, `y` del tile `t` del banco `bank`.
+pub fn Screen.bit(s: Screen, bank: u64, t: u64, x: u64, y: u64) -> u64 {
+    let a = bank * 4096 + t * 16 + y
     let b = 7 - x
-    ((s.tiles[a].to_u64() >> b) & 1) | (((s.tiles[a + 8].to_u64() >> b) & 1) << 1)
+    ((s.chr[a].to_u64() >> b) & 1) | (((s.chr[a + 8].to_u64() >> b) & 1) << 1)
 }
 
-pub fn Screen.sprite(mut s: Screen, x: u64, y: u64, t: u64, pal: u64) {
-    for j in 0..8 {
-        for i in 0..8 {
-            let c = s.bit(0x1000, t, i, j)
-            if c != 0 && x + i < W && y + j < H { s.px[(y + j) * W + x + i] = s.pal[16 + pal * 4 + c] }
+/// Dibuja el fondo desde `map` y despues los sprites.
+pub fn Screen.compose(mut s: Screen) {
+    for ty in 0..30 {
+        for tx in 0..32 {
+            let t = s.map[ty * 32 + tx].to_u64()
+            let at = s.map[960 + (ty / 4) * 8 + tx / 4].to_u64()
+            let p = (at >> (((ty >> 1) & 1) * 4 + ((tx >> 1) & 1) * 2)) & 3
+            let a = s.bg_bank * 4096 + t * 16
+            for j in 0..8 {
+                let lo = s.chr[a + j].to_u64()
+                let hi = s.chr[a + j + 8].to_u64()
+                for i in 0..8 {
+                    let c = ((lo >> (7 - i)) & 1) | (((hi >> (7 - i)) & 1) << 1)
+                    let x = (tx * 8 + i + W - s.scroll) % W
+                    s.px[(ty * 8 + j) * W + x] = s.pal[if c == 0 { 0 } else { p * 4 + c }]
+                }
+            }
         }
+    }
+    s.sprites()
+}
+
+pub fn Screen.sprites(mut s: Screen) {
+    let n = s.oam.len()
+    for k in 0..n {
+        let o = s.oam[n - 1 - k]
+        for j in 0..8 {
+            for i in 0..8 {
+                let c = s.bit(s.spr_bank, o.tile, if o.attr & 64 != 0 { 7 - i } else { i }, j)
+                let x = o.x + i.to_i64()
+                let y = o.y + j.to_i64()
+                if c != 0 && x >= 0 && x < 256 && y >= 0 && y < 240 {
+                    s.px[y.to_u64() * W + x.to_u64()] = s.pal[16 + (o.attr & 3) * 4 + c]
+                }
+            }
+        }
+    }
+}
+
+pub fn Screen.rect(mut s: Screen, x: u64, y: u64, w: u64, h: u64, c: u8) {
+    for py in y..std.num.min(y + h, H) {
+        for px in x..std.num.min(x + w, W) { s.px[py * W + px] = c }
+    }
+}
+
+/// Los colores de la NES, como los muestra Mesen.
+pub fn nes_rgb(c: u8, skin: u64) -> u32 {
+    if skin >= 2 {
+        // los otros colores salen del brillo de la paleta original
+        let base = nes_rgb(c, 0)
+        let light = (((base >> 16) & 255) * 30 + ((base >> 8) & 255) * 59 + (base & 255) * 11) / 100
+        // el rojo marca lo elegido: que se vea sobre el fondo
+        if c == 0x16 { light = 165 }
+        return match skin {
+            2 => blend(0x0F2A0F, 0xB5D33D, light)
+            3 => blend(0x140A00, 0xFFC02E, light)
+            4 => if light < 110 { blend(0x14062B, 0xE5399E, light * 255 / 110) } else { blend(0xE5399E, 0xA8FBFF, (light - 110) * 255 / 145) }
+            _ => blend(0x000000, 0xFFFFFF, light)
+        }
+    }
+    if skin == 1 {
+        let m: u32 = match c {
+            0x0F => 0x12242B
+            0x0C => 0x173D49
+            0x16 => 0xC65B3B
+            0x30 => 0xEEE8D0
+            0x28 => 0xD7D0B8
+            0x2A => 0x87CC39
+            0x21 => 0x5B91A3
+            0x24 => 0x9B75A5
+            0x1A => 0x43695A
+            0x17 => 0xC19A51
+            _ => 1
+        }
+        if m != 1 { return m }
+    }
+    match c {
+        0x00 => 0x666666
+        0x01 => 0x002A88
+        0x02 => 0x1412A7
+        0x03 => 0x3B00A4
+        0x04 => 0x5C007E
+        0x05 => 0x6E0040
+        0x06 => 0x6C0600
+        0x07 => 0x561D00
+        0x08 => 0x333500
+        0x09 => 0x0B4800
+        0x0A => 0x005200
+        0x0B => 0x004F08
+        0x0C => 0x00404D
+        0x10 => 0xADADAD
+        0x11 => 0x155FD9
+        0x12 => 0x4240FF
+        0x13 => 0x7527FE
+        0x14 => 0xA01ACC
+        0x15 => 0xB71E7B
+        0x16 => 0xB53120
+        0x17 => 0x994E00
+        0x18 => 0x6B6D00
+        0x19 => 0x388700
+        0x1A => 0x0C9300
+        0x1B => 0x008F32
+        0x1C => 0x007C8D
+        0x20 | 0x30 => 0xFFFEFF
+        0x21 => 0x64B0FF
+        0x22 => 0x9290FF
+        0x23 => 0xC676FF
+        0x24 => 0xF36AFF
+        0x25 => 0xFE6ECC
+        0x26 => 0xFE8170
+        0x27 => 0xEA9E22
+        0x28 => 0xBCBE00
+        0x29 => 0x88D800
+        0x2A => 0x5CE430
+        0x2B => 0x45E082
+        0x2C => 0x48CDDE
+        0x2D => 0x4F4F4F
+        0x31 => 0xC0DFFF
+        0x32 => 0xD3D2FF
+        0x33 => 0xE8C8FF
+        0x34 => 0xFBC2FF
+        0x35 => 0xFEC4EA
+        0x36 => 0xFECCC5
+        0x37 => 0xF7D8A5
+        0x38 => 0xE4E594
+        0x39 => 0xCFEF96
+        0x3A => 0xBDF4AB
+        0x3B => 0xB3F3CC
+        0x3C => 0xB5EBF2
+        0x3D => 0xB8B8B8
+        _ => 0
     }
 }
 
@@ -79,7 +256,7 @@ pub fn muted(e: Engine, page: u64, i: u64) -> bool {
     ((if page == 1 { e.mute_x } else { e.mute_d }) >> i) & 1 == 1
 }
 
-priv fn note_name(e: Engine, n: u64, bass: bool) -> str {
+pub fn note_name(e: Engine, n: u64, bass: bool) -> str {
     if n == 0 { return "---" }
     if n == 1 { return "OFF" }
     let k = n - 2
@@ -91,124 +268,92 @@ priv fn note_name(e: Engine, n: u64, bass: bool) -> str {
     out
 }
 
-/// Titulo, patron, tempo y barra de pestanas. En la barra entran ocho: de LIV en adelante se corre.
-pub fn Screen.header(mut s: Screen, e: Engine, tab: u64) {
-    let pat = e.cur_pat
-    let word = match e.play {
-        0 => "STOP"
-        1 => "PLAY"
-        _ => "SONG"
-    }
-    let bank = ""
-    bank.push_byte((65 + pat / 8).to_u8() & 127)
-    let bpm = e.bpm()
-    s.text(14, 1, "PAT $bank${pat % 8 + 1} ${bpm / 100}${bpm / 10 % 10}${bpm % 10} $word", WHITE)
-    s.text(1, 1, "BOTTLE BEATS", RED)
-    let first = first_tab(tab)
-    for i in 0..8 { s.text(1 + i * 4, 2, tab_name(first + i), if first + i == tab { RED } else { WHITE }) }
-}
-
-/// Primera pestana que se ve en la barra.
-pub fn first_tab(tab: u64) -> u64 { if tab >= LIV { 1 } else { 0 } }
-
-/// La pantalla de la pestana elegida, igual que en la consola.
-pub fn Screen.draw(mut s: Screen, e: Engine, u: Ui, error: u32) {
-    for i in 0..s.base.len() { s.map[i] = if u.tab == SEQ { s.base[i] } else { 0 } }
-    s.header(e, u.tab)
-    let help = match u.tab {
-        SEQ => if u.cur.y < 8 { "Z:STEP X:ACCENT SPACE:PLAY" } else { "Z:STEP A/S:NOTE SPACE:PLAY" }
-        MIX => "L/R:VOLUME Z:MUTE X:SOLO"
-        SNG => "Z/X:CHANGE E:END ENTER:PLAY"
-        DEM => "Z:LOAD"
-        _ => "Q/W:CHANGE TAB"
-    }
-    if error == 0 { s.text(1, 28, help, WHITE) } else { s.text(1, 28, "NO AUDIO: ERROR $error", RED) }
-    match u.tab {
-        SEQ => s.draw_seq(e, u.cur)
-        MIX => s.draw_mix(e, u)
-        SNG => s.draw_song(e, u)
-        DEM => s.draw_demo(u)
-        _ => {
-            s.text(1, 12, "${tab_name(u.tab)} IS NOT IN THIS VERSION YET", RED)
-            s.compose()
-        }
-    }
-    let jump: u64 = if e.play != 0 && e.vis_step & 3 == 0 { 3 } else { 0 }
-    s.sprite(247, 208 - jump, 7, 2)
-    s.sprite(247, 216 - jump, 8, 2)
-}
-
-pub fn Screen.draw_seq(mut s: Screen, e: Engine, cur: Cursor) {
-    let pat = e.cur_pat
-    s.text(2, 3, if cur.page == 0 { "1/2" } else { "2/2" }, WHITE)
-    let len = e.pattern_len(pat)
-    let drums = if cur.page == 0 { e.pattern(pat) } else { e.pattern2(pat) }
-    for i in 0..11 {
-        let y = lane_row(i)
-        let quiet = muted(e, cur.page, i)
-        s.lane_label(e, cur.page, i)
-        if quiet { s.text(25, y, "MUTE", RED) }
-        for x in 0..16 {
-            let off: u64 = if x >= len { 200 } else if x & 4 == 0 { 192 } else { 194 }
-            let t: u64 = if i >= 8 {
-                if e.at(e.notes(pat, i - 8) + x) != 0 { 202 } else { off }
-            } else if (e.at(drums + x) >> i) & 1 == 0 {
-                off
-            } else if (e.at(drums + 16 + x) >> i) & 1 == 1 {
-                198
-            } else {
-                196
-            }
-            s.tile(8 + x, y, t)
-            s.tile(8 + x, y + 1, t + 1)
-        }
-        if i == cur.y && i >= 8 && !quiet {
-            s.text(25, y, note_name(e, e.at(e.notes(pat, i - 8) + cur.x), i == 8), WHITE)
-        }
-    }
-    s.compose()
-    // el orden importa: lo primero que dibuja la consola queda arriba
-    for i in 0..11 {
-        if e.leds[lane_id(cur.page, i)] > 0 { s.sprite(48, lane_row(i) * 8, 6, 0) }
-    }
-    if e.play != 0 && e.vis_pat == pat {
-        s.sprite(64 + e.vis_step * 8, 26, 4, 0)
-        s.sprite(64 + e.vis_step * 8, 158, 4, 0)
-    }
-    let y = lane_row(cur.y) * 8
-    s.sprite(64 + cur.x * 8, y, 1, 1)
-    s.sprite(64 + cur.x * 8, y + 8, 2, 1)
+/// Nombre de cuatro letras de la fila `lane` del motor.
+pub fn lane_name(e: Engine, lane: u64) -> str {
+    let a = beats.data.LANE_NAMES + lane * 4
+    let out = ""
+    for k in 0..4 { std.text.push_byte(mut out, e.at(a + k).to_u8()) }
+    out
 }
 
 pub fn Screen.lane_label(mut s: Screen, e: Engine, page: u64, i: u64) {
-    let name = beats.data.LANE_NAMES + lane_id(page, i) * 4
-    let color = if muted(e, page, i) { GRAY } else { RED }
-    for k in 0..4 { s.tile(2 + k, lane_row(i), e.at(name + k) - 32 + color) }
+    s.text(2, lane_row(i), lane_name(e, lane_id(page, i)), if muted(e, page, i) { GRAY } else { RED })
 }
 
-pub fn Screen.compose(mut s: Screen) {
-    for ty in 0..30 {
-        for tx in 0..32 {
-            let t = s.map[ty * 32 + tx].to_u64()
-            let at = s.map[960 + (ty / 4) * 8 + tx / 4].to_u64()
-            let p = (at >> (((ty >> 1) & 1) * 4 + ((tx >> 1) & 1) * 2)) & 3
-            for j in 0..8 {
-                for i in 0..8 {
-                    let c = s.bit(0, t, i, j)
-                    s.px[(ty * 8 + j) * W + tx * 8 + i] = s.pal[if c == 0 { 0 } else { p * 4 + c }]
+/// La ventana entera en `out`: la columna de pestanas y a su derecha la pantalla. Sin `bar` (portada y
+/// juegos) la columna queda negra.
+pub fn Screen.framed(s: Screen, mut out: Vec<u8>, tab: u64, bar: bool) {
+    out.clear()
+    let wide = W + SIDE
+    for y in 0..H {
+        for _x in 0..SIDE { out.push(0x0F) }
+        for x in 0..W { out.push(s.px[y * W + x]) }
+    }
+    for y in 0..H { out[y * wide + SIDE - 2] = 0x00 }
+    if !bar { return }
+    let names = ["SEQUENCER", "TRACKER", "PIANO", "SYNTH", "MIXER", "LIVE", "SONG", "DEMOS", "GAMES", "OPTIONS"
+        "BEATS 1", "BEATS 2", "SAMPLER", "BB SYNTH", "LFO", "KEYS", "ABOUT"]
+    for i in 0..NTABS {
+        let top = tab_top(i)
+        let on = i == tab
+        for y in top..top + TAB_STEP - 2 {
+            for x in 2..SIDE - 5 { out[y * wide + x] = if on { 0x16 } else { 0x00 } }
+        }
+        let name = if s.es { spanish(names[i].clone()) } else { names[i].clone() }
+        for k in 0..name.len() {
+            let rows = small_glyph(name.byte(k))
+            for j in 0..5 {
+                for b in 0..3 {
+                    if (rows >> (14 - j * 3 - b)) & 1 == 1 {
+                        out[(top + 3 + j) * wide + 5 + k * 4 + b] = if on { 0x30 } else { 0x10 }
+                    }
                 }
             }
         }
     }
 }
 
-/// Copia la pantalla a `out` en RGBA, con cada pixel repetido `k` x `k`.
-pub fn Screen.scale(s: Screen, mut out: Vec<u8>, k: u64) {
+/// Letra chica de 3 x 5 para las pestanas: 15 bits, de arriba a abajo. Solo las que hacen falta.
+priv fn small_glyph(c: u8) -> u64 {
+    match c {
+        'A' => 0b010_101_111_101_101
+        'B' => 0b110_101_110_101_110
+        'F' => 0b111_100_110_100_100
+        '1' => 0b010_110_010_010_111
+        '2' => 0b110_001_010_100_111
+        'C' => 0b011_100_100_100_011
+        'D' => 0b110_101_101_101_110
+        'E' => 0b111_100_110_100_111
+        'G' => 0b011_100_101_101_011
+        'H' => 0b101_101_111_101_101
+        'I' => 0b111_010_010_010_111
+        'J' => 0b001_001_001_101_010
+        'K' => 0b101_101_110_101_101
+        'L' => 0b100_100_100_100_111
+        'M' => 0b101_111_111_101_101
+        'N' => 0b110_101_101_101_101
+        'O' => 0b010_101_101_101_010
+        'P' => 0b110_101_110_100_100
+        'Q' => 0b010_101_101_110_011
+        'R' => 0b110_101_110_101_101
+        'S' => 0b011_100_010_001_110
+        'T' => 0b111_010_010_010_010
+        'U' => 0b101_101_101_101_111
+        'V' => 0b101_101_101_101_010
+        'X' => 0b101_101_010_101_101
+        'Y' => 0b101_101_010_010_010
+        'Z' => 0b111_001_010_100_111
+        _ => 0
+    }
+}
+
+/// Copia los colores de `px`, de `wide` de ancho, a `out` en RGBA, con cada pixel repetido `k` x `k`.
+pub fn scale_rgba(px: Vec<u8>, wide: u64, mut out: Vec<u8>, k: u64, skin: u64) {
     out.clear()
-    for y in 0..H {
+    for y in 0..px.len() / wide {
         let row = out.len()
-        for x in 0..W {
-            let c = nes_rgb(s.px[y * W + x])
+        for x in 0..wide {
+            let c = nes_rgb(px[y * wide + x], skin)
             for _i in 0..k {
                 out.push((c >> 16).to_u8())
                 out.push((c >> 8).to_u8())
@@ -217,7 +362,19 @@ pub fn Screen.scale(s: Screen, mut out: Vec<u8>, k: u64) {
             }
         }
         for _j in 1..k {
-            for i in 0..W * k * 4 { out.push(out[row + i]) }
+            for i in 0..wide * k * 4 { out.push(out[row + i]) }
         }
     }
+}
+pub const SKINS: u64 = 6
+
+/// De `a` (t = 0) a `b` (t = 255).
+priv fn blend(a: u32, b: u32, t: u32) -> u32 {
+    let out = 0u32
+    for shift in [16u32, 8u32, 0u32] {
+        let x = (a >> shift) & 255
+        let y = (b >> shift) & 255
+        out |= ((x * (255 - t) + y * t) / 255) << shift
+    }
+    out
 }

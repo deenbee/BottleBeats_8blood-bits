@@ -1,0 +1,227 @@
+/// Lo de cada canal de BEATS 1 y 2 (28): solo, reverb, lo-fi y sample propio, como en Bottle Beats mini.
+/// La reverb es la del original: el sample convolucionado consigo mismo, filtrado y con caida.
+namespace beats
+
+pub const NCH: u64 = 28
+pub const NCHP: u64 = 11
+pub const CH_SOLO: u64 = 0
+pub const CH_RVB: u64 = 1
+pub const CH_INPUT: u64 = 2   // %
+pub const CH_MIX: u64 = 3     // %
+pub const CH_DECAY: u64 = 4   // x 100
+pub const CH_CUT: u64 = 5     // Hz
+pub const CH_LOFI: u64 = 6
+pub const CH_DRIVE: u64 = 7   // %
+pub const CH_TAPE: u64 = 8    // x 1000
+pub const CH_LMIX: u64 = 9    // %
+pub const CH_TONE: u64 = 10   // %
+
+/// (minimo, maximo, de fabrica, paso grande)
+pub fn chdef(k: u64) -> (u64, u64, u64, u64) {
+    match k {
+        CH_INPUT => (0, 100, 25, 10)
+        CH_MIX => (0, 100, 5, 10)
+        CH_DECAY => (0, 200, 0, 10)
+        CH_CUT => (20, 5000, 250, 100)
+        CH_DRIVE => (0, 100, 80, 10)
+        CH_TAPE => (1, 20, 5, 5)
+        CH_LMIX => (0, 100, 50, 10)
+        CH_TONE => (0, 100, 50, 10)
+        _ => (0, 1, 0, 1)
+    }
+}
+
+/// FFT de base 2 en el lugar; `sign` -1 directa, 1 inversa (sin dividir).
+priv fn fft(mut re: Vec<f64>, mut im: Vec<f64>, sign: f64) {
+    let n = re.len()
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n >> 1
+        while j & bit != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j | bit
+        if i < j {
+            let a = re[i]
+            re[i] = re[j]
+            re[j] = a
+            let b = im[i]
+            im[i] = im[j]
+            im[j] = b
+        }
+    }
+    let len: u64 = 2
+    while len <= n {
+        let ang = sign * std.f64.TAU / len.to_f64()
+        let half = len / 2
+        for k in 0..half {
+            let wr = std.f64.cos(ang * k.to_f64())
+            let wi = std.f64.sin(ang * k.to_f64())
+            let a = k
+            while a < n {
+                let b = a + half
+                let tr = re[b] * wr - im[b] * wi
+                let ti = re[b] * wi + im[b] * wr
+                re[b] = re[a] - tr
+                im[b] = im[a] - ti
+                re[a] += tr
+                im[a] += ti
+                a += len
+            }
+        }
+        len *= 2
+    }
+}
+
+/// Los primeros `a.len()` puntos de la convolucion de `a` con `b`.
+priv fn convolve(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    let n: u64 = 1
+    while n < a.len() + std.num.min(b.len(), a.len()) { n *= 2 }
+    let re: Vec<f64> = Vec.filled(n, 0.0)
+    let im: Vec<f64> = Vec.filled(n, 0.0)
+    // las dos senales reales viajan juntas: una como parte real y otra como imaginaria
+    for i in 0..a.len() { re[i] = a[i] }
+    for i in 0..std.num.min(b.len(), a.len()) { im[i] = b[i] }
+    fft(mut re, mut im, -1.0)
+    let pr: Vec<f64> = Vec.filled(n, 0.0)
+    let pi: Vec<f64> = Vec.filled(n, 0.0)
+    for k in 0..n {
+        let m = (n - k) % n
+        let ar = (re[k] + re[m]) * 0.5
+        let ai = (im[k] - im[m]) * 0.5
+        let br = (im[k] + im[m]) * 0.5
+        let bi = (re[m] - re[k]) * 0.5
+        pr[k] = ar * br - ai * bi
+        pi[k] = ar * bi + ai * br
+    }
+    fft(mut pr, mut pi, 1.0)
+    [pr[i] / n.to_f64() for i in 0..a.len()]
+}
+
+/// La respuesta al impulso que arma el original: el sample repetido si la caida es corta, al pico 1,
+/// con entrada y salida suaves, pasa altos de ida y vuelta, y caida exponencial.
+priv fn impulse(x: Vec<f64>, decay: f64, cut: f64) -> Vec<f64> {
+    let ir = x.clone()
+    let repeats = if decay < 1.5 { ((2.0 - decay) * 2.0).to_u64() } else { 0u64 }
+    let gain: f64 = 0.5
+    for _r in 1..std.num.max(repeats, 1) {
+        for v in x { ir.push(v * gain) }
+        gain *= 0.5
+    }
+    let peak: f64 = 0.000000000001
+    for v in ir { peak = std.f64.max(peak, std.f64.abs(v)) }
+    let n = ir.len()
+    let fade = std.num.min(2048, n)
+    for i in 0..n { ir[i] = ir[i] / peak }
+    for i in 0..fade {
+        let t = if fade > 1 { i.to_f64() / (fade - 1).to_f64() } else { 1.0 }
+        ir[i] *= t
+        ir[n - fade + i] *= 1.0 - t
+    }
+    filtfilt_high(mut ir, cut)
+    for i in 0..n {
+        let t = if n > 1 { i.to_f64() / (n - 1).to_f64() } else { 0.0 }
+        ir[i] *= std.f64.exp(-t * (1.0 / decay) * 5.0)
+    }
+    ir
+}
+
+/// Como scipy.signal.filtfilt con un pasa altos de Butterworth de orden 4: las puntas se alargan 15
+/// muestras en espejo, se filtra de ida y de vuelta arrancando en regimen, y se recortan.
+priv fn filtfilt_high(mut x: Vec<f64>, hz: f64) {
+    let n = x.len()
+    let pad = std.num.min(15, if n > 0 { n - 1 } else { 0u64 })
+    if n == 0 { return }
+    let v: Vec<f64> = Vec.with_capacity(n + pad * 2)
+    for i in 0..pad { v.push(2.0 * x[0] - x[pad - i]) }
+    for i in 0..n { v.push(x[i]) }
+    for i in 0..pad { v.push(2.0 * x[n - 1] - x[n - 2 - i]) }
+    for _pass in 0..2 {
+        butter_high(mut v, hz)
+        for i in 0..v.len() / 2 {
+            let t = v[i]
+            v[i] = v[v.len() - 1 - i]
+            v[v.len() - 1 - i] = t
+        }
+    }
+    for i in 0..n { x[i] = v[pad + i] }
+}
+
+/// Pasa altos de Butterworth de orden 4 (dos secciones), ya en regimen sobre la primera muestra: un
+/// pasa altos no deja pasar lo constante, asi que solo la primera seccion ve algo.
+priv fn butter_high(mut x: Vec<f64>, hz: f64) {
+    let start = x[0]
+    let first = true
+    for q in [0.541196100146197f64, 1.3065629648763766] {
+        let w = std.f64.TAU * hz / 44100.0
+        let cw = std.f64.cos(w)
+        let alpha = std.f64.sin(w) / (2.0 * q)
+        let a0 = 1.0 + alpha
+        let b0 = (1.0 + cw) / 2.0 / a0
+        let b1 = -(1.0 + cw) / a0
+        let a1 = -2.0 * cw / a0
+        let a2 = (1.0 - alpha) / a0
+        let x1 = if first { start } else { 0.0 }
+        let x2 = x1
+        let y1: f64 = 0.0
+        let y2: f64 = 0.0
+        for k in 0..x.len() {
+            let v = x[k]
+            let y = b0 * v + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2
+            x2 = x1
+            x1 = v
+            y2 = y1
+            y1 = y
+            x[k] = y
+        }
+        first = false
+    }
+}
+
+/// Un golpe con su tono ya aplicado (estereo, 44100), con la parte mojada de la reverb ya calculada.
+/// `gl`, `gr` son el volumen por el paneo. Devuelve estereo.
+pub fn channel_render(dry: Vec<f64>, wet: Vec<f64>, p: Vec<u64>, at: u64, gl: f64, gr: f64, noise: Vec<f64>, still: bool) -> Vec<f32> {
+    let frames = dry.len() / 2
+    let mix = p[at + CH_MIX].to_f64() / 100.0
+    let input = p[at + CH_INPUT].to_f64() / 100.0
+    let reverb = p[at + CH_RVB] != 0
+    let ready = wet.len() == dry.len()
+    let out: Vec<f32> = Vec.filled(frames * 2, 0.0f32)
+    for side in 0..2 {
+        let g = if side == 0 { gl } else { gr }
+        let low: f64 = 0.0
+        for k in 0..frames {
+            let v = dry[k * 2 + side]
+            let x = if reverb { input * g * ((1.0 - mix) * v + mix * if ready { wet[k * 2 + side] } else { 0.0 }) } else { v * g }
+            if p[at + CH_LOFI] != 0 {
+                let drive = p[at + CH_DRIVE].to_f64() / 100.0
+                let tone = p[at + CH_TONE].to_f64() / 100.0
+                let wetness = p[at + CH_LMIX].to_f64() / 100.0
+                let hiss = if still { 0.0 } else { noise[(k * 2 + side) % noise.len()] * p[at + CH_TAPE].to_f64() / 1000.0 }
+                let e = std.f64.exp(2.0 * x * (1.0 + drive * 5.0))
+                let c = (e - 1.0) / (e + 1.0) + hiss
+                low = if k == 0 { c } else { 0.08 * c + 0.92 * low }
+                let y = (1.0 - tone) * low + tone * (c - low)
+                y = std.f64.floor(y * 255.0 + 0.5) / 255.0
+                y = std.f64.max(-1.0, std.f64.min(1.0, y))
+                x = (1.0 - wetness) * x + wetness * y
+            }
+            out[k * 2 + side] = x.to_f32()
+        }
+    }
+    out
+}
+
+/// La parte mojada: `pitched` convolucionado con la respuesta que sale del sample original.
+pub fn channel_wet(pitched: Vec<f64>, source: Vec<f64>, decay: u64, cut: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(pitched.len(), 0.0)
+    let secs = std.f64.max(0.01, decay.to_f64() / 100.0)
+    for side in 0..2 {
+        let a = [pitched[k * 2 + side] for k in 0..pitched.len() / 2]
+        let s = [source[k * 2 + side] for k in 0..source.len() / 2]
+        let w = convolve(a, impulse(s, secs, cut.to_f64()))
+        for k in 0..w.len() { out[k * 2 + side] = w[k] }
+    }
+    out
+}
